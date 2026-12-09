@@ -281,5 +281,32 @@ class TestSetupReadline(unittest.TestCase):
         self.assertTrue(any("menu-complete" in c for c in calls))
 
 
+
+class TestNewCommandCompletion(unittest.TestCase):
+    def test_new_commands_complete_by_name(self):
+        self.assertIn("/profile", _complete("/pro", "/pro"))
+        self.assertIn("/chats", _complete("/cha", "/cha"))
+        self.assertIn("/more", _complete("/mo", "/mo"))
+        self.assertIn("/generate-mock-data", _complete("/gen", "/gen"))
+
+    def test_profile_and_chats_subcommands(self):
+        self.assertEqual(_complete("/profile u", "u"), ["use"])
+        self.assertEqual(_complete("/chats r", "r"), ["resume"])
+
+    def test_profile_names_complete_after_use(self):
+        with patch("glean_code.completion._profile_names", return_value=["prod", "sandbox"]):
+            self.assertEqual(_complete("/profile use s", "s"), ["sandbox"])
+
+    def test_mock_types_complete_including_comma_lists(self):
+        self.assertEqual(_complete("/generate-mock-data --type sl", "sl"), ["slack"])
+        self.assertEqual(_complete("/generate-mock-data --type slack,ji", "slack,ji"),
+                         ["slack,jira"])
+        self.assertIn("all", _complete("/generate-mock-data --type a", "a"))
+
+    def test_config_output_values(self):
+        self.assertEqual(_complete("/config set output j", "j"), ["json"])
+        self.assertIn("timeout", _complete("/config set ti", "ti"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,10 @@ Quoted strings are preserved. JSON arguments can be passed as a single token.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
+import functools
+import io
 import json
 import os
 import re
@@ -22,17 +25,23 @@ from typing import Any, Callable, Dict, List, Optional, Tuple  # noqa: F401
 
 from . import __version__
 from . import ui
+from . import history as _history
+from . import mock_generate as _mockgen
 from . import _indexing_walk as _walk
 from . import flow as _flow
 from . import graph as _graph
 from . import mcp_control as _mcp
 from . import personal as _personal
-from .client import GleanClient, GleanError
+from .client import GleanClient, GleanError, agent_output_text, stream_citations, stream_text
 from .config import (
     Config,
     MODES,
+    OUTPUTS,
+    PROFILE_KEYS,
     SECURE_REFS,
+    TOKEN_KEYS,
     is_secure_ref,
+    mask_token,
     normalize_instance_host,
     resolve_secure,
 )
@@ -71,7 +80,9 @@ def _sanitize_for_history(line: str) -> str:
     try:
         toks = shlex.split(line)
     except ValueError:
-        return line
+        # An unbalanced quote defeats shlex. This line is about to be written
+        # to ~/.gleancode/history, so mask by pattern instead of passing it on.
+        return _mask_unparseable(line)
     out: List[str] = []
     i = 0
     sensitive_flags = {"--token", "--indexing-token", "--indexing_token"}
@@ -99,7 +110,62 @@ def _sanitize_for_history(line: str) -> str:
     return " ".join(shlex.quote(t) for t in out)
 
 
+_SECRET_AFTER_FLAG = re.compile(
+    r"(--(?:token|indexing-token|indexing_token)\s+)(\S+)")
+_SECRET_AFTER_CONFIG = re.compile(
+    r"(config\s+set\s+(?:api_token|indexing_token)\s+)(\S+)")
+
+
+def _mask_unparseable(line: str) -> str:
+    """Regex fallback for _sanitize_for_history when shlex cannot split a line."""
+    def mask(m: "re.Match") -> str:
+        value = m.group(2).strip("'\"")
+        return m.group(1) + (value if is_secure_ref(value) else "***")
+    return _SECRET_AFTER_CONFIG.sub(mask, _SECRET_AFTER_FLAG.sub(mask, line))
+
+
 # -------------------- arg parsing --------------------
+
+# Flags that are switches, never followed by a value. Without this list
+# `/chat --new what changed?` parsed "what" as the value of --new and sent only
+# "changed?". `--url` is absent on purpose: /mcp uses it bare, but most commands
+# give it a value.
+BOOLEAN_FLAGS = frozenset({
+    "json", "new", "stream", "explain", "no-terms", "no-browser", "reindex",
+    "with-counts", "with-status", "dry-run", "no-per-user", "unlisted", "public",
+    "all", "print", "no-open", "stdio", "mock", "meta", "assistant", "agents",
+    "use", "clear",
+})
+
+
+class FlagError(Exception):
+    """A flag value that cannot be used; dispatch reports it as a usage error."""
+
+
+def _num_flag(flags: Dict[str, Any], *names: str, default: Any = None,
+              kind: Callable[[Any], Any] = int, minimum: Optional[float] = None) -> Any:
+    """Read a numeric flag, trying each spelling in `names` in turn.
+
+    A bad value raises FlagError, which dispatch turns into a usage message,
+    instead of a ValueError the REPL can only report as "Unhandled error". A
+    bare `--limit` with no value is an error too, rather than int(True) == 1.
+    """
+    for name in names:
+        if name not in flags:
+            continue
+        raw = flags[name]
+        if raw is True:
+            raise FlagError(f"--{name} needs a value.")
+        try:
+            value = kind(raw)
+        except (TypeError, ValueError):
+            noun = "an integer" if kind is int else "a number"
+            raise FlagError(f"--{name} must be {noun}, not {raw!r}.") from None
+        if minimum is not None and value < minimum:
+            raise FlagError(f"--{name} must be at least {minimum:g}.")
+        return value
+    return default
+
 
 def parse_args(tokens: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     positional: List[str] = []
@@ -109,7 +175,10 @@ def parse_args(tokens: List[str]) -> Tuple[List[str], Dict[str, Any]]:
         t = tokens[i]
         if t.startswith("--"):
             key = t[2:]
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+            if key in BOOLEAN_FLAGS:
+                flags[key] = True
+                i += 1
+            elif i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
                 flags[key] = tokens[i + 1]
                 i += 2
             else:
@@ -200,7 +269,7 @@ def _render_explain(ex: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def _render_search(resp: Dict[str, Any]) -> str:
+def _render_search(resp: Dict[str, Any], start: int = 1) -> str:
     results = resp.get("results", [])
     # The banner belongs to the response, not to one command, so a plain
     # /search in local mode carries it just as /personal search does.
@@ -209,7 +278,7 @@ def _render_search(resp: Dict[str, Any]) -> str:
     if not results:
         return "\n\n".join(banner + [ui.style("No results.", ui.C.GREY)])
     lines = list(banner)
-    for i, r in enumerate(results, 1):
+    for i, r in enumerate(results, start):
         title = r.get("title", "(untitled)")
         url   = r.get("url", "")
         ds    = r.get("datasource", "")
@@ -245,6 +314,11 @@ class Session:
         self.current_chat_id: Optional[str] = None
         self.command_history: List[str] = []
         self.running = True
+        # Set by the REPL to persist history; None keeps it in memory only, so
+        # tests and embedders never write to the user's home directory.
+        self.history_file: Optional[Path] = None
+        # The last /search, so /more can fetch its next page.
+        self.last_search: Optional[Dict[str, Any]] = None
 
     def refresh_client(self) -> None:
         self.client = GleanClient(self.config)
@@ -254,9 +328,21 @@ HANDLERS: Dict[str, Handler] = {}
 
 
 def register(name: str):
+    """Add a handler to HANDLERS.
+
+    The stored and returned function reports a FlagError as a usage message,
+    so a bad numeric flag fails cleanly however the handler is reached:
+    through dispatch, the planner, or a direct call.
+    """
     def deco(fn: Handler) -> Handler:
-        HANDLERS[name] = fn
-        return fn
+        @functools.wraps(fn)
+        def handler(s: "Session", pos, flags):
+            try:
+                return fn(s, pos, flags)
+            except FlagError as e:
+                ui.print_err(str(e))
+        HANDLERS[name] = handler
+        return handler
     return deco
 
 
@@ -327,6 +413,7 @@ def cmd_clear(s: Session, pos, flags):
 def cmd_status(s: Session, pos, flags):
     cfg = s.config
     rows = [
+        ("profile",       cfg.profile or ui.style("(none — /profile save <name>)", ui.C.GREY)),
         ("instance",      cfg.instance or ui.style("(unset)", ui.C.GREY)),
         ("base_url",      cfg.effective_base_url or ui.style("(computed from instance)", ui.C.GREY)),
         ("api_token",     _display_token(cfg.api_token)),
@@ -335,6 +422,8 @@ def cmd_status(s: Session, pos, flags):
         ("mode",          ui.style(cfg.effective_mode, ui.C.GREEN if cfg.effective_mode == "live" else ui.C.YELLOW)),
         ("mode setting",  cfg.mode),
         ("default_page_size", str(cfg.default_page_size)),
+        ("output",        cfg.output),
+        ("timeout",       f"{cfg.timeout}s, {cfg.max_retries} retries"),
         ("mock_corpus",   cfg.mock_corpus_path or ui.style("(built-in Acme corpus)", ui.C.GREY)),
         ("local index",   _personal_status_line()),
         ("current_chat_id",   s.current_chat_id or ui.style("(none)", ui.C.GREY)),
@@ -458,35 +547,53 @@ def cmd_logout(s: Session, pos, flags):
     ui.print_ok("Credentials cleared. Back to mock mode.")
 
 
+# Integer config keys and their minimum value.
+_CONFIG_INT_KEYS = {"default_page_size": 1, "timeout": 1, "max_retries": 0,
+                    "redirect_port": 1}
+_CONFIG_CHOICES = {"output": OUTPUTS, "mode": MODES}
+
+
 @register("config")
 def cmd_config(s: Session, pos, flags):
     if not pos or pos[0] == "list":
-        data = s.config.to_dict()
-        for key in ("api_token", "indexing_token"):
-            v = data.get(key)
-            if not v:
-                continue
-            if is_secure_ref(v):
-                continue  # ref names are not secrets — leave verbatim
-            data[key] = "***" + str(v)[-4:]
+        # Literal tokens are masked everywhere they appear, saved profiles
+        # included; secure-ref names are not secrets and stay verbatim.
         print(ui.rule("config"))
-        print(_render_json(data))
+        print(_render_json(s.config.to_display_dict()))
         print(ui.rule())
         return
     action = pos[0]
     if action == "get" and len(pos) >= 2:
-        print(getattr(s.config, pos[1], None))
+        key = pos[1]
+        if not hasattr(s.config, key):
+            ui.print_err(f"Unknown config key: {key}")
+            return
+        if key == "profiles":
+            print(_render_json(s.config.to_display_dict()["profiles"]))
+            return
+        value = getattr(s.config, key)
+        print(mask_token(value) if key in TOKEN_KEYS else value)
         return
     if action == "set" and len(pos) >= 3:
         key, value = pos[1], pos[2]
-        if key == "default_page_size":
+        if key in ("profile", "profiles"):
+            ui.print_err("Profiles are managed with /profile save|use|delete.")
+            return
+        if not hasattr(s.config, key):
+            ui.print_err(f"Unknown config key: {key}")
+            return
+        if key in _CONFIG_INT_KEYS:
+            low = _CONFIG_INT_KEYS[key]
             try:
                 value = int(value)
             except ValueError:
-                ui.print_err("default_page_size must be an integer.")
+                ui.print_err(f"{key} must be an integer.")
                 return
-        if not hasattr(s.config, key):
-            ui.print_err(f"Unknown config key: {key}")
+            if value < low:
+                ui.print_err(f"{key} must be at least {low}.")
+                return
+        if key in _CONFIG_CHOICES and value not in _CONFIG_CHOICES[key]:
+            ui.print_err(f"{key} must be one of: {', '.join(_CONFIG_CHOICES[key])}.")
             return
         setattr(s.config, key, value)
         s.config.save()
@@ -570,7 +677,7 @@ def _mcp_config(s: Session, pos, flags) -> None:
 
 def _mcp_start(s: Session, flags) -> None:
     try:
-        port = int(flags.get("port") or _mcp.DEFAULT_PORT)
+        port = _num_flag(flags, "port", default=_mcp.DEFAULT_PORT, minimum=1)
     except (TypeError, ValueError):
         ui.print_err("--port must be an integer.")
         return
@@ -742,10 +849,31 @@ def cmd_doctor(s: Session, pos, flags):
     print(ui.rule())
 
 
+def _readline_clear_history() -> None:
+    try:
+        import readline
+        readline.clear_history()
+    except Exception:
+        pass
+
+
 @register("history")
 def cmd_history(s: Session, pos, flags):
-    limit = int(flags.get("limit", 20))
+    limit = _num_flag(flags, "limit", default=20, minimum=1)
     items = s.command_history[-limit:]
+    if flags.get("clear"):
+        s.command_history.clear()
+        if s.history_file is not None:
+            try:
+                s.history_file.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                ui.print_err(f"Could not remove {s.history_file}: {e}")
+                return
+        _readline_clear_history()
+        ui.print_ok("History cleared.")
+        return
     if not items:
         print(ui.style("(no history yet)", ui.C.GREY))
         return
@@ -768,10 +896,12 @@ def cmd_chat(s: Session, pos, flags):
     elif not chat_id:
         chat_id = s.current_chat_id
     agent = flags.get("agent")
-    stream = bool(flags.get("stream"))
 
+    if flags.get("stream"):
+        _chat_streamed(s, message, chat_id, agent)
+        return
     try:
-        resp = s.client.chat(message, chat_id=chat_id, agent=agent, stream=stream)
+        resp = s.client.chat(message, chat_id=chat_id, agent=agent)
     except GleanError as e:
         ui.print_err(str(e))
         return
@@ -780,22 +910,306 @@ def cmd_chat(s: Session, pos, flags):
     print(ui.box("Glean Assistant", _render_chat_response(resp)))
 
 
+def _print_stream(events, title: str, colour: str) -> List[Dict[str, Any]]:
+    """Print each event's text the moment it arrives; return the events.
+
+    A box needs its full contents before it can draw its right edge, so a
+    stream gets a rule above and below instead.
+    """
+    seen: List[Dict[str, Any]] = []
+    print(ui.rule(title))
+    wrote = False
+    try:
+        for event in events:
+            seen.append(event)
+            piece = stream_text(event)
+            if piece:
+                sys.stdout.write(ui.style(piece, colour) if colour else piece)
+                sys.stdout.flush()
+                wrote = True
+    finally:
+        if wrote:
+            print()
+    if not wrote:
+        print(ui.style("(no content)", ui.C.GREY))
+    return seen
+
+
+def _chat_streamed(s: Session, message: str, chat_id: Optional[str],
+                   agent: Optional[str]) -> None:
+    try:
+        events = _print_stream(s.client.chat_stream(message, chat_id=chat_id, agent=agent),
+                               "Glean Assistant", "")
+    except GleanError as e:
+        print()
+        ui.print_err(str(e))
+        return
+    for event in events:
+        if event.get("chatId"):
+            s.current_chat_id = event["chatId"]
+    cites, seen = [], set()
+    for event in events:
+        for c in stream_citations(event):
+            d = c.get("sourceDocument", {})
+            key = d.get("url") or d.get("title")
+            if key and key not in seen:
+                seen.add(key)
+                cites.append(f"{d.get('title', '(untitled)')}  "
+                             f"{ui.style(d.get('url', ''), ui.C.GREY, ui.C.UNDER)}")
+    if cites:
+        print("\n" + ui.style("Citations", ui.C.CYAN, ui.C.BOLD))
+        print(ui.bullet_list(cites))
+    print(ui.rule())
+
+
 @register("search")
 def cmd_search(s: Session, pos, flags):
     if not pos:
         ui.print_err("Usage: /search <query>")
         return
     query = " ".join(pos)
-    page_size = int(flags.get("page-size") or flags.get("page_size") or s.config.default_page_size)
+    page_size = _num_flag(flags, "page-size", "page_size", default=s.config.default_page_size, minimum=1)
     datasource = flags.get("datasource")
+    cursor = flags.get("cursor")
+    if cursor is True:
+        raise FlagError("--cursor needs a value (the cursor a previous search returned).")
+    _search_page(s, query, page_size, datasource, cursor, start=1)
+
+
+def _search_page(s: Session, query: str, page_size: int, datasource: Optional[str],
+                 cursor: Optional[str], start: int) -> None:
+    """Fetch and render one page, remembering where the next one starts."""
     try:
-        resp = s.client.search(query, page_size=page_size, datasource=datasource)
+        resp = s.client.search(query, page_size=page_size, datasource=datasource,
+                               cursor=cursor)
     except GleanError as e:
         ui.print_err(str(e))
         return
+    results = resp.get("results") or []
+    next_cursor = resp.get("cursor") if resp.get("hasMoreResults") else None
+    s.last_search = {"query": query, "page_size": page_size, "datasource": datasource,
+                     "cursor": next_cursor, "next_start": start + len(results)}
     print(ui.rule(f"search: {query}"))
-    print(_render_search(resp))
+    print(_render_search(resp, start=start))
+    if next_cursor:
+        print("\n  " + ui.style("More results: /more", ui.C.TEAL))
     print(ui.rule())
+
+
+@register("more")
+def cmd_more(s: Session, pos, flags):
+    """Next page of the last /search."""
+    last = s.last_search
+    if not last:
+        ui.print_err("Nothing to continue. Run /search <query> first.")
+        return
+    if not last.get("cursor"):
+        ui.print_info(f"No more results for \"{last['query']}\".")
+        return
+    _search_page(s, last["query"], last["page_size"], last["datasource"],
+                 last["cursor"], start=last["next_start"])
+
+
+# -------------------- saved chats --------------------
+
+def _chat_when(ts: Any) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(ts)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+@register("chats")
+def cmd_chats(s: Session, pos, flags):
+    """List saved chats, show one, or resume one as the current conversation."""
+    action = pos[0] if pos else "list"
+    if action == "list":
+        try:
+            resp = s.client.list_chats()
+        except GleanError as e:
+            ui.print_err(str(e))
+            return
+        chats = [r.get("chat") or {} for r in resp.get("chatResults") or []]
+        limit = _num_flag(flags, "limit", default=20, minimum=1)
+        if not chats:
+            print(ui.style("(no saved chats)", ui.C.GREY))
+            return
+        rows = []
+        for c in chats[:limit]:
+            marker = ui.style(" ◉", ui.C.PURPLE) if c.get("id") == s.current_chat_id else ""
+            label = (c.get("name") or "(untitled)") + marker
+            when = _chat_when(c.get("updateTime") or c.get("createTime"))
+            rows.append((c.get("id", "?"), f"{label}  {ui.style(when, ui.C.GREY)}"))
+        print(ui.rule("chats"))
+        print(ui.kv_table(rows, colour=ui.C.BLUE))
+        print("\n  " + ui.style("Resume one: /chats resume <id>", ui.C.TEAL))
+        print(ui.rule())
+        return
+
+    if action in ("show", "resume"):
+        chat_id = pos[1] if len(pos) > 1 else None
+        if not chat_id and action == "resume":
+            # No id: pick up the most recently updated chat.
+            try:
+                recent = s.client.list_chats().get("chatResults") or []
+            except GleanError as e:
+                ui.print_err(str(e))
+                return
+            chat_id = ((recent[0] if recent else {}).get("chat") or {}).get("id")
+            if not chat_id:
+                ui.print_err("No saved chats to resume.")
+                return
+        if not chat_id:
+            ui.print_err(f"Usage: /chats {action} <chat-id>")
+            return
+        try:
+            resp = s.client.get_chat(chat_id)
+        except GleanError as e:
+            ui.print_err(str(e))
+            return
+        chat = (resp.get("chatResult") or {}).get("chat") or {}
+        messages = chat.get("messages") or []
+        last = _num_flag(flags, "last", default=6, minimum=1)
+        print(ui.rule(f"chat: {chat.get('name') or chat_id}"))
+        if not messages:
+            print(ui.style("  (no messages)", ui.C.GREY))
+        for m in messages[-last:]:
+            who = "You" if m.get("author") == "USER" else "Glean"
+            colour = ui.C.CYAN if who == "You" else ui.C.BLUE
+            text = "".join(f.get("text", "") for f in m.get("fragments") or [])
+            if text.strip():
+                print(ui.style(f"  {who}", colour, ui.C.BOLD))
+                print("  " + text.strip().replace("\n", "\n  "))
+                print()
+        if len(messages) > last:
+            print(ui.style(f"  ({len(messages) - last} earlier message(s) not shown; "
+                           f"--last <n> shows more)", ui.C.GREY))
+        if action == "resume":
+            s.current_chat_id = chat.get("id") or chat_id
+            ui.print_ok("Resumed. Your next message continues this chat; /chat --new starts fresh.")
+        print(ui.rule())
+        return
+
+    ui.print_err("Usage: /chats [list | show <id> | resume [<id>]]")
+
+
+# -------------------- profiles --------------------
+
+def _profile_summary(prof: Dict[str, Any]) -> str:
+    host = normalize_instance_host(prof.get("instance")) or "(no instance)"
+    token = prof.get("api_token")
+    auth = ("token " + mask_token(token)) if token else "no token"
+    mode = prof.get("mode") or "auto"
+    return f"{host}  ·  {auth}  ·  mode {mode}"
+
+
+@register("profile")
+def cmd_profile(s: Session, pos, flags):
+    """Save, switch between, and delete named tenant connections."""
+    cfg = s.config
+    action = pos[0] if pos else "list"
+    name = pos[1] if len(pos) > 1 else None
+
+    if action == "list":
+        if not cfg.profiles:
+            print(ui.style("(no profiles — /profile save <name> stores the current "
+                           "connection)", ui.C.GREY))
+            return
+        rows = []
+        for pname in sorted(cfg.profiles):
+            label = pname + (ui.style("  ● active", ui.C.GREEN) if pname == cfg.profile else "")
+            rows.append((label, _profile_summary(cfg.profiles[pname])))
+        print(ui.rule("profiles"))
+        print(ui.kv_table(rows, colour=ui.C.BLUE))
+        print(ui.rule())
+        return
+
+    if action not in ("save", "use", "delete"):
+        ui.print_err("Usage: /profile [list | save <name> | use <name> | delete <name>]")
+        return
+    if not name:
+        ui.print_err(f"Usage: /profile {action} <name>")
+        return
+    if not cfg.valid_profile_name(name):
+        ui.print_err("Profile names are 1-40 letters, digits, '.', '_' or '-', "
+                     "starting with a letter or digit.")
+        return
+
+    if action == "save":
+        replaced = name in cfg.profiles
+        cfg.save_profile(name)
+        cfg.save()
+        ui.print_ok(f"{'Updated' if replaced else 'Saved'} profile '{name}' "
+                    f"({_profile_summary(cfg.profiles[name])}).")
+        return
+
+    if name not in cfg.profiles:
+        known = ", ".join(sorted(cfg.profiles)) or "none saved yet"
+        ui.print_err(f"No profile named '{name}' ({known}).")
+        return
+
+    if action == "use":
+        cfg.use_profile(name)
+        cfg.save()
+        s.refresh_client()
+        # A chat id belongs to one tenant; carrying it across would send it to another.
+        s.current_chat_id = None
+        s.last_search = None
+        ui.print_ok(f"Switched to '{name}' — {_profile_summary(cfg.profiles[name])}. "
+                    f"Mode is now {cfg.effective_mode}.")
+        return
+
+    cfg.delete_profile(name)
+    cfg.save()
+    ui.print_ok(f"Deleted profile '{name}'. The active connection is unchanged.")
+
+
+# -------------------- mock data generation --------------------
+
+@register("generate-mock-data")
+def cmd_generate_mock_data(s: Session, pos, flags):
+    """Write a fictional corpus for one or more source types, for mock mode."""
+    raw_type = flags.get("type") or (pos[0] if pos else None)
+    if not raw_type or raw_type is True:
+        ui.print_err("Usage: /generate-mock-data --type <source>[,<source>...] "
+                     f"[--count <n>] [--company <name>] [--out <file>] [--seed <n>] [--use]\n"
+                     f"  sources: {', '.join(_mockgen.SOURCE_TYPES)}, all")
+        return
+    try:
+        types = _mockgen.parse_types(str(raw_type))
+    except ValueError as e:
+        ui.print_err(str(e))
+        return
+    count = _num_flag(flags, "count", default=_mockgen.DEFAULT_COUNT, minimum=1)
+    if count > _mockgen.MAX_COUNT:
+        raise FlagError(f"--count is capped at {_mockgen.MAX_COUNT} documents per source.")
+    seed = _num_flag(flags, "seed", default=None)
+    company = flags.get("company")
+    if company is True:
+        raise FlagError("--company needs a value.")
+    out = flags.get("out")
+    if out is True:
+        raise FlagError("--out needs a file path.")
+    path = Path(out).expanduser() if out else _mockgen.default_path(types)
+
+    corpus = _mockgen.generate(types, count=count, company=company or None, seed=seed)
+    try:
+        _mockgen.write(corpus, path)
+    except OSError as e:
+        ui.print_err(f"Could not write {path}: {e}")
+        return
+    # mock_corpus caches by path, and regenerating rewrites the same path, so
+    # drop the cache or mock mode would keep serving the previous file.
+    _mockgen.mock_corpus_reset()
+    n_docs = len(corpus["documents"])
+    ui.print_ok(f"Wrote {n_docs} {', '.join(types)} document(s) to {path}")
+    if flags.get("use"):
+        s.config.mock_corpus_path = str(path)
+        s.config.save()
+        s.refresh_client()
+        ui.print_ok("Mock mode now serves this corpus (mock_corpus_path updated).")
+    else:
+        print("  " + ui.style(f"Use it: /config set mock_corpus_path {path}", ui.C.TEAL))
 
 
 @register("graph")
@@ -805,10 +1219,10 @@ def cmd_graph(s: Session, pos, flags):
         ui.print_err('Usage: /graph <query> [--html out.html]')
         return
     query = " ".join(pos)
-    page_size = int(flags.get("page-size") or flags.get("page_size") or 25)
+    page_size = _num_flag(flags, "page-size", "page_size", default=25, minimum=1)
     datasource = flags.get("datasource")
-    min_shared = int(flags.get("min-shared") or flags.get("min_shared") or
-                     _graph.DEFAULT_MIN_SHARED)
+    min_shared = _num_flag(flags, "min-shared", "min_shared",
+                           default=_graph.DEFAULT_MIN_SHARED, minimum=1)
     with_terms = not (flags.get("no-terms") or flags.get("no_terms"))
 
     try:
@@ -860,7 +1274,7 @@ def cmd_graph(s: Session, pos, flags):
 
 @register("datasources.list")
 def cmd_datasources_list(s: Session, pos, flags):
-    sample = int(flags.get("sample") or 100)
+    sample = _num_flag(flags, "sample", default=100, minimum=1)
     with_counts = bool(flags.get("with-counts") or flags.get("with_counts"))
     with_status = bool(flags.get("with-status") or flags.get("with_status"))
     try:
@@ -1909,12 +2323,23 @@ def cmd_agents_run(s: Session, pos, flags):
         return
     agent_id = pos[0]
     input_text = " ".join(pos[1:])
+    if flags.get("stream"):
+        try:
+            _print_stream(s.client.agent_run_stream(agent_id, input_text),
+                          f"Agent {agent_id}", ui.C.PURPLE)
+        except GleanError as e:
+            print()
+            ui.print_err(str(e))
+            return
+        print(ui.rule())
+        return
     try:
-        resp = s.client.agent_run(agent_id, input_text, stream=bool(flags.get("stream")))
+        resp = s.client.agent_run(agent_id, input_text)
     except GleanError as e:
         ui.print_err(str(e))
         return
-    print(ui.box(f"Agent {agent_id}", resp.get("output", _render_json(resp)), colour=ui.C.PURPLE))
+    output = agent_output_text(resp) or _render_json(resp)
+    print(ui.box(f"Agent {agent_id}", output, colour=ui.C.PURPLE))
 
 
 @register("tools.list")
@@ -1982,7 +2407,7 @@ def cmd_docs_perms(s: Session, pos, flags):
 @register("entities.list")
 def cmd_entities_list(s: Session, pos, flags):
     kind = flags.get("kind", "PEOPLE")
-    page_size = int(flags.get("page-size") or flags.get("page_size") or s.config.default_page_size)
+    page_size = _num_flag(flags, "page-size", "page_size", default=s.config.default_page_size, minimum=1)
     try:
         resp = s.client.list_entities(kind=kind, page_size=page_size, query=flags.get("query"))
     except GleanError as e:
@@ -2116,7 +2541,7 @@ def cmd_shortcuts_list(s: Session, pos, flags):
     try:
         resp = s.client.shortcuts_list(
             query=flags.get("query"),
-            page_size=int(flags.get("page-size") or flags.get("page_size") or 20),
+            page_size=_num_flag(flags, "page-size", "page_size", default=20, minimum=1),
         )
     except GleanError as e:
         ui.print_err(str(e))
@@ -2324,7 +2749,7 @@ def cmd_summarize(s: Session, pos, flags):
 
 @register("verification.list")
 def cmd_verification_list(s: Session, pos, flags):
-    count = int(flags.get("count") or flags.get("limit") or 20)
+    count = _num_flag(flags, "count", "limit", default=20, minimum=1)
     try:
         resp = s.client.verification_list(count=count)
     except GleanError as e:
@@ -2365,7 +2790,7 @@ def cmd_verification_remind(s: Session, pos, flags):
     if not pos:
         ui.print_err("Usage: /verification.remind <doc-id> [--days <n>] [--assignee <email>] [--reason <text>]")
         return
-    days = int(flags.get("days") or 30)
+    days = _num_flag(flags, "days", default=30, minimum=1)
     try:
         resp = s.client.verification_remind(
             pos[0],
@@ -2643,7 +3068,7 @@ def _flow_status(s: Session) -> None:
 
 def _flow_enrich(s: Session, flags) -> None:
     try:
-        limit = int(flags.get("limit") or 50)
+        limit = _num_flag(flags, "limit", default=50, minimum=1)
     except (TypeError, ValueError):
         ui.print_err("--limit must be an integer.")
         return
@@ -2718,12 +3143,12 @@ def _flow_show(s: Session, flags) -> None:
         ui.print_info("Nothing captured for this instance and mode yet.")
         return
     try:
-        max_docs = int(flags.get("docs") or 6)
+        max_docs = _num_flag(flags, "docs", default=6, minimum=0)
     except (TypeError, ValueError):
         ui.print_err("--docs must be an integer.")
         return
     try:
-        max_links = int(flags.get("links") or 3)
+        max_links = _num_flag(flags, "links", default=3, minimum=0)
     except (TypeError, ValueError):
         ui.print_err("--links must be an integer.")
         return
@@ -2917,7 +3342,7 @@ def _personal_index(s: Session, pos, flags) -> None:
         return
     folder = pos[0]
     try:
-        max_bytes = int(flags["max-bytes"]) if flags.get("max-bytes") else None
+        max_bytes = _num_flag(flags, "max-bytes", default=None, minimum=1)
     except (TypeError, ValueError):
         ui.print_err("--max-bytes must be an integer number of bytes.")
         return
@@ -2981,7 +3406,7 @@ def _personal_search(s: Session, pos, flags) -> None:
         return
     query = " ".join(pos)
     try:
-        limit = int(flags.get("limit") or s.config.default_page_size)
+        limit = _num_flag(flags, "limit", default=s.config.default_page_size, minimum=1)
     except (TypeError, ValueError):
         ui.print_err("--limit must be an integer.")
         return
@@ -3078,7 +3503,7 @@ def _personal_related(s: Session, pos, flags) -> None:
         return
     ref = " ".join(pos)
     try:
-        limit = int(flags.get("limit") or 8)
+        limit = _num_flag(flags, "limit", default=8, minimum=1)
     except (TypeError, ValueError):
         ui.print_err("--limit must be an integer.")
         return
@@ -3201,6 +3626,8 @@ _PLANNER_SYSTEM_PROMPT = (
 _NL_DESTRUCTIVE = {
     # auth / config
     "login", "logout", "indexing.rotate-token",
+    # writes a corpus file, and with --use repoints mock mode at it
+    "generate-mock-data",
     # local-side writes
     "feedback", "scaffold",
     # client API writes
@@ -3231,6 +3658,8 @@ _NL_DESTRUCTIVE = {
 _NL_DESTRUCTIVE_SUBS = {
     # Sub-verbs that mutate, for commands that take their verb positionally.
     "config":   ("set",),
+    # use switches which tenant and credentials every later command reaches
+    "profile":  ("save", "use", "delete"),
     "personal": ("index", "purge", "link"),
     "flow":     ("purge", "enrich", "link"),
 }
@@ -3239,6 +3668,9 @@ _NL_DESTRUCTIVE_SUBS = {
 def _nl_is_destructive(cmd: str, args: str) -> bool:
     if cmd in _NL_DESTRUCTIVE:
         return True
+    # /history --clear deletes the saved history; the switch can come anywhere.
+    if cmd == "history":
+        return "--clear" in args.split()
     # /config set, /personal purge and friends mutate; their read verbs do not.
     subs = _NL_DESTRUCTIVE_SUBS.get(cmd)
     if subs:
@@ -3422,12 +3854,36 @@ def cmd_ask(s: Session, pos, flags):
 
 # -------------------- dispatcher --------------------
 
-def dispatch(session: Session, line: str) -> None:
+# Commands --json leaves alone: they prompt for input (which redirected stdout
+# would hide), drive a login, or are the planner, whose steps print their own.
+_JSON_EXEMPT = frozenset({"ask", "login", "auth", "insights", "flow", "personal",
+                          "scaffold", "exit", "quit", "clear"})
+
+
+def dispatch(session: Session, line: str) -> bool:
+    """Run one line. Returns False if the command reported an error.
+
+    A handler signals failure by calling ui.print_err, so success is simply
+    "no new errors" — which is what lets a piped run exit non-zero without
+    every handler having to return a status.
+    """
     line = line.strip()
     if not line:
-        return
-    session.command_history.append(_sanitize_for_history(line))
+        return True
+    mark = ui.error_count()
+    sanitized = _sanitize_for_history(line)
+    session.command_history.append(sanitized)
+    if session.history_file is not None:
+        _history.append(sanitized, path=session.history_file)
 
+    try:
+        _dispatch(session, line)
+    except FlagError as e:
+        ui.print_err(str(e))
+    return ui.error_count() == mark
+
+
+def _dispatch(session: Session, line: str) -> None:
     # ?<text> = /ask shortcut
     if line.startswith("?"):
         rest = line[1:].strip()
@@ -3439,7 +3895,7 @@ def dispatch(session: Session, line: str) -> None:
 
     # bare text = /chat shortcut
     if not line.startswith("/"):
-        HANDLERS["chat"](session, [line], {})
+        _run(session, "chat", HANDLERS["chat"], [line], {})
         return
 
     try:
@@ -3455,4 +3911,39 @@ def dispatch(session: Session, line: str) -> None:
         ui.print_err(f"Unknown command: /{name}. Try /help.")
         return
     pos, flags = parse_args(rest)
-    handler(session, pos, flags)
+    _run(session, name, handler, pos, flags)
+
+
+def _run(session: Session, name: str, handler: Handler, pos, flags) -> None:
+    """Call a handler, as rendered text or, with --json, as the raw response."""
+    as_json = bool(flags.pop("json", False)) or session.config.output == "json"
+    if not as_json or name in _JSON_EXEMPT:
+        handler(session, pos, flags)
+        return
+    if name in ("chat", "agents.run"):
+        # A stream renders as it arrives; JSON wants the merged whole instead.
+        flags.pop("stream", None)
+
+    client = session.client
+    recorded: List[Any] = []
+    previous = getattr(client, "recorded", None)
+    client.recorded = recorded
+    mark = ui.error_count()
+    rendered = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(rendered):
+            handler(session, pos, flags)
+    finally:
+        client.recorded = previous
+
+    errors = ui.errors_since(mark)
+    if errors:
+        # The message already went to stderr; stdout gets it as JSON too, so
+        # a consumer parsing stdout sees the failure rather than nothing.
+        print(json.dumps({"error": errors[-1]}, ensure_ascii=False))
+    elif recorded:
+        print(json.dumps(recorded[-1], indent=2, ensure_ascii=False))
+    else:
+        # No API call (/status, /help, ...): there is no response to print,
+        # so the rendered output stands in for it.
+        sys.stdout.write(rendered.getvalue())

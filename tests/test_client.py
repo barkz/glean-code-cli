@@ -6,7 +6,9 @@ from unittest.mock import patch, MagicMock
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from glean_code.client import GleanClient, GleanError, _mock_response
+from glean_code.client import (
+    GleanClient, GleanError, _mock_response, agent_output_text, stream_text,
+)
 from glean_code.config import Config
 
 
@@ -124,20 +126,19 @@ class TestMockResponse(unittest.TestCase):
 
     # --- /agents/runs/wait and /agents/runs/stream ---
 
-    def test_agent_run_wait_returns_output(self):
+    def test_agent_run_wait_returns_spec_shaped_messages(self):
+        # AgentRunWaitResponse: {run, messages[{role, content[{type, text}]}]}
         resp = _mock_response("/agents/runs/wait", {"agent_id": "agt_research", "input": "hello"})
-        self.assertIn("output", resp)
-        self.assertIn("agt_research", resp["output"])
+        self.assertEqual(resp["run"]["agent_id"], "agt_research")
+        self.assertEqual(resp["messages"][-1]["role"], "GLEAN_AI")
+        self.assertIn("agt_research", agent_output_text(resp))
 
-    def test_agent_run_stream_returns_output(self):
-        resp = _mock_response("/agents/runs/stream", {"agent_id": "agt_sales", "input": "hi"})
-        self.assertIn("output", resp)
-        self.assertIn("runId", resp)
+    def test_agent_output_text_skips_the_user_turn(self):
+        resp = _mock_response("/agents/runs/wait", {"agent_id": "a", "input": "my question"})
+        self.assertNotIn("my question", agent_output_text(resp).split("Finished task:")[0])
 
-    def test_agent_run_unique_run_ids(self):
-        r1 = _mock_response("/agents/runs/wait", {"agentId": "a", "input": "x"})
-        r2 = _mock_response("/agents/runs/wait", {"agentId": "a", "input": "x"})
-        self.assertNotEqual(r1["runId"], r2["runId"])
+    def test_agent_output_text_accepts_the_legacy_output_key(self):
+        self.assertEqual(agent_output_text({"output": "done"}), "done")
 
     # --- /tools/list and /tools/call ---
 
@@ -356,15 +357,15 @@ class TestGleanClientMockMode(unittest.TestCase):
 
     def test_agent_run_wait_path(self):
         with patch("glean_code.client._mock_response") as mock_fn:
-            mock_fn.return_value = {"output": "done", "runId": "r1"}
-            self.client.agent_run("agt_1", "do something", stream=False)
+            mock_fn.return_value = {"messages": []}
+            self.client.agent_run("agt_1", "do something")
         self.assertEqual(mock_fn.call_args[0][0], "/agents/runs/wait")
 
-    def test_agent_run_stream_path(self):
-        with patch("glean_code.client._mock_response") as mock_fn:
-            mock_fn.return_value = {"output": "done", "runId": "r1"}
-            self.client.agent_run("agt_1", "do something", stream=True)
-        self.assertEqual(mock_fn.call_args[0][0], "/agents/runs/stream")
+    def test_agent_run_stream_yields_events_in_mock_mode(self):
+        events = list(self.client.agent_run_stream("agt_1", "do something"))
+        self.assertGreater(len(events), 1)
+        text = "".join(stream_text(e) for e in events)
+        self.assertIn("[mock agent agt_1]", text)
 
     def test_get_documents_by_ids(self):
         with patch("glean_code.client._mock_response") as mock_fn:

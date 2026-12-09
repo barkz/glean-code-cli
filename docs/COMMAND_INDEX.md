@@ -4,8 +4,8 @@ Every command, grouped by surface.
 
 | Area | Commands |
 | --- | --- |
-| Shell | `/help` `/status` `/doctor` `/auth` `/login` `/logout` `/open` `/ask` `/config` `/mode` `/mcp` `/flow` `/history` `/clear` `/exit` |
-| Chat and search | `/chat` `/search` `/autocomplete` `/recommendations` `/feedback` `/datasources.list` |
+| Shell | `/help` `/status` `/doctor` `/auth` `/login` `/logout` `/open` `/ask` `/config` `/profile` `/mode` `/mcp` `/flow` `/history` `/generate-mock-data` `/clear` `/exit` |
+| Chat and search | `/chat` `/chats` `/search` `/more` `/autocomplete` `/recommendations` `/feedback` `/datasources.list` |
 | Glean Personal | `/personal index` `/personal search` `/personal status` `/personal sources` `/personal show` `/personal related` `/personal link` `/personal purge` |
 | Indexing — read & debug | `/datasources.status` `/datasources.config` `/documents.status` `/documents.count` `/users.count` `/documents.access` `/debug.document` `/debug.documents` `/debug.user` `/indexing.rotate-token` |
 | Indexing — single write | `/index.document` `/index.permissions` `/index.user` `/index.group` `/index.membership` and their `/index.delete-*` partners |
@@ -22,6 +22,6 @@ Every command, grouped by surface.
 | Summarize & messages | `/summarize` `/messages.get` |
 | Scaffold | `/scaffold chat` `/scaffold search` `/scaffold agent` |
 
-Bare text with no leading slash is a shortcut for `/chat`. Inside the REPL, `/help` prints this same list and `/help <command>` prints the full entry.
+Bare text with no leading slash is a shortcut for `/chat`. Add `--json` to any command for its raw API response; see [Output, exit status and scripting](COMMANDS.md#output-exit-status-and-scripting). Inside the REPL, `/help` prints this same list and `/help <command>` prints the full entry.
 
 **Full per-command reference — usage, parameters, examples, and the REST endpoint behind each one — is in [COMMANDS.md](COMMANDS.md).**

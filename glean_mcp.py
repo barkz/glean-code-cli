@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Glean MCP server.
 
-Exposes Glean's search, chat, and agent surfaces as MCP tools for use with
-Claude Code, Claude Desktop, Cursor, and any other MCP-compatible client.
+Exposes Glean's search, chat, document, people, agent and tool surfaces as
+MCP tools for use with Claude Code, Claude Desktop, Cursor, and any other
+MCP-compatible client.
 
 Setup — Claude Code (.claude/settings.json):
     {
@@ -115,7 +116,7 @@ except ImportError:
     sys.exit(1)
 
 from glean_code.config import Config
-from glean_code.client import GleanClient, GleanError
+from glean_code.client import GleanClient, GleanError, agent_output_text
 from glean_code import flow as _flow
 from glean_code import personal as _personal
 
@@ -302,12 +303,145 @@ def run_agent(agent_id: str, input: str) -> str:
     except GleanError as e:
         return f"Error: {e}"
 
-    output = resp.get("output", "")
-    run_id = resp.get("runId", "")
+    output = agent_output_text(resp)
     result = output if output else json.dumps(resp, indent=2)
-    if run_id:
-        result = f"[run_id: {run_id}]\n\n{result}"
+    status = (resp.get("run") or {}).get("status")
+    if status:
+        result = f"[status: {status}]\n\n{result}"
     return _label(result)
+
+
+# ── documents, people, tools ─────────────────────────────────────────────────
+
+def _documents_in(resp: dict) -> list:
+    """/getdocuments results as a list, whichever shape the response used.
+
+    The spec returns a map keyed by the requested id or URL; the mock and
+    local adapters return a list. Accept both.
+    """
+    docs = resp.get("documents") or []
+    if isinstance(docs, dict):
+        docs = list(docs.values())
+    return [d for d in docs if isinstance(d, dict)]
+
+
+def _document_text(doc: dict) -> str:
+    body = doc.get("body") or {}
+    if body.get("textContent"):
+        return body["textContent"]
+    content = doc.get("content") or {}
+    if content.get("fullTextList"):
+        return "\n".join(content["fullTextList"])
+    return ""
+
+
+@mcp.tool()
+def read_document(url_or_id: str, max_chars: int = 20000) -> str:
+    """Read the full text of one document from the Glean index.
+
+    Pass a URL or document id from a search result or chat citation. Use this
+    after search when a snippet is not enough to answer. Long documents are
+    cut at max_chars.
+
+    When the server is started with GLEAN_MOCK=1 this returns a fictional
+    document, prefixed with a [MOCK MODE] banner.
+    """
+    is_url = "://" in url_or_id
+    try:
+        resp = _client.get_documents(
+            urls=[url_or_id] if is_url else None,
+            ids=None if is_url else [url_or_id],
+            include_content=True,
+        )
+    except GleanError as e:
+        return f"Error: {e}"
+    docs = _documents_in(resp)
+    if not docs:
+        return _label(f"No document found for '{url_or_id}'.")
+    doc = docs[0]
+    if doc.get("error"):
+        return _label(f"Glean could not return '{url_or_id}': {doc['error']}")
+    header = [doc.get("title") or "(untitled)"]
+    meta = "  ".join(x for x in (doc.get("datasource"), doc.get("url")) if x)
+    if meta:
+        header.append(meta)
+    text = _document_text(doc)
+    if not text:
+        return _label("\n".join(header) + "\n\n(Glean returned no text for this document.)")
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n\n[truncated at {max_chars} characters]"
+    return _label("\n".join(header) + "\n\n" + text)
+
+
+@mcp.tool()
+def get_person(email: str) -> str:
+    """Look up a person in the company directory by email address.
+
+    Returns their name, title, department and, where Glean has them, location
+    and manager. Use it to answer "who is X" or to put a name to a document
+    author.
+
+    When the server is started with GLEAN_MOCK=1 this returns a fictional
+    person, prefixed with a [MOCK MODE] banner.
+    """
+    try:
+        resp = _client.person(email)
+    except GleanError as e:
+        return f"Error: {e}"
+    if resp.get("results"):  # PeopleResponse, as the spec defines it
+        person = resp["results"][0]
+        md = person.get("metadata") or {}
+        fields = [
+            ("name", person.get("name")), ("email", md.get("email") or email),
+            ("title", md.get("title")), ("department", md.get("department")),
+            ("location", md.get("location")),
+            ("manager", (md.get("manager") or {}).get("name")),
+        ]
+    elif resp.get("name"):  # the mock's flat shape
+        fields = [(k, resp.get(k)) for k in ("name", "email", "title", "department")]
+    else:
+        return _label(f"No person found for '{email}'.")
+    return _label("\n".join(f"{k}: {v}" for k, v in fields if v))
+
+
+@mcp.tool()
+def list_tools() -> str:
+    """List the Glean tools (actions) the current token can call.
+
+    Use the name from each result with call_tool.
+
+    When the server is started with GLEAN_MOCK=1 this returns fictional
+    tools, prefixed with a [MOCK MODE] banner.
+    """
+    try:
+        resp = _client.tools_list()
+    except GleanError as e:
+        return f"Error: {e}"
+    tools = resp.get("tools") or []
+    if not tools:
+        return _label("No tools available.")
+    lines = ["Available tools:", ""]
+    for tool in tools:
+        lines.append(f"  {tool.get('name', '?')}  \u2014 {tool.get('description', '')}")
+    return _label("\n".join(lines))
+
+
+@mcp.tool()
+def call_tool(name: str, parameters: Optional[dict] = None) -> str:
+    """Call a Glean tool by name with a JSON object of parameters.
+
+    Tools can take actions in connected apps (create a document, file a
+    ticket), so confirm with the user before calling one that writes.
+    Use list_tools to see what is available.
+
+    When the server is started with GLEAN_MOCK=1 nothing is executed: the
+    response is fictional and prefixed with a [MOCK MODE] banner.
+    """
+    try:
+        resp = _client.tools_call(name, parameters or {})
+    except GleanError as e:
+        return f"Error: {e}"
+    return _label(json.dumps(resp, indent=2, ensure_ascii=False))
 
 
 # ── flow mapper ───────────────────────────────────────────────────────────────

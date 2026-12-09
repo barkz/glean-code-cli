@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -812,7 +812,7 @@ class TestGleanShapes(_Index):
     def test_autocomplete_renders_in_the_repl(self):
         session = Session(Config(mode="local"))
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["autocomplete"](session, ["cal"], {})
         self.assertNotIn("(no suggestions)", buf.getvalue())
 
@@ -997,7 +997,7 @@ class TestLocalMode(_Index):
             if flags.get("path", "missing") is None:
                 flags = dict(flags, path=doc)
             buf = io.StringIO()
-            with redirect_stdout(buf):
+            with redirect_stdout(buf), redirect_stderr(buf):
                 HANDLERS[command](session, pos, flags)
             out = buf.getvalue()
             self.assertIn("/personal index", out, command)
@@ -1008,7 +1008,7 @@ class TestLocalMode(_Index):
         credential gate should stand in its way."""
         session = Session(Config(mode="local"))
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["index.document"](session, [], {
                 "path": str(self.corpus / "comp.md"), "datasource": "d",
                 "object-type": "A", "public": True, "dry-run": True})
@@ -1025,7 +1025,7 @@ class TestLocalMode(_Index):
         self.index()
         session = Session(Config(mode="local"))
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["ask"](session, ["find my notes on calibration"], {})
         out = buf.getvalue()
         self.assertIn("[local] using canned plan", out)
@@ -1045,7 +1045,7 @@ class TestPersonalCommand(_Index):
     def _run(self, pos, flags=None):
         session = Session(Config(mode="local"))
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["personal"](session, pos, flags or {})
         return buf.getvalue()
 
@@ -1227,7 +1227,7 @@ class TestModeCommand(_Index):
         session = Session(Config())
         buf = io.StringIO()
         with mock.patch.object(Config, "save", lambda self: None):
-            with redirect_stdout(buf):
+            with redirect_stdout(buf), redirect_stderr(buf):
                 HANDLERS["mode"](session, pos, {})
         return buf.getvalue()
 

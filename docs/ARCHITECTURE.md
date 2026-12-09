@@ -73,7 +73,7 @@ These move in lockstep:
 ## Known divergences
 
 Twelve Client API commands currently diverge from Glean's published OpenAPI spec; mock mode
-masks all of it. See the [API incompatibility report](../incompat_report.md).
+masks all of it. See the [API incompatibility report](history/incompat_report.md).
 
 ## Tests
 

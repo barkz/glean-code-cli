@@ -127,14 +127,33 @@ DOCS: Dict[str, CommandDoc] = {
         "usage": "/config [get <key> | set <key> <value> | list]",
         "params": [
             ("get", "Print the value of a single key."),
-            ("set", "Set a key. Valid keys include instance, api_token, act_as, base_url, oauth_client_id, oauth_client_instance, oauth_scopes, redirect_port, mode, theme, default_page_size, mock_corpus_path."),
-            ("list", "Print the full config."),
+            ("set", "Set a key. Valid keys include instance, api_token, act_as, base_url, oauth_client_id, oauth_client_instance, oauth_scopes, redirect_port, mode, theme, default_page_size, mock_corpus_path, output (text|json), timeout (seconds per request, default 60), max_retries (retries on 429/502/503/504, default 3)."),
+            ("list", "Print the full config. Literal tokens are masked, including inside saved profiles."),
         ],
         "examples": [
             "/config list",
             "/config set mode live",
             "/config set default_page_size 20",
             "/config set mock_corpus_path ~/demo-corpus.json",
+            "/config set output json",
+            "/config set timeout 120",
+        ],
+        "endpoint": "(local, ~/.gleancode/config.json)",
+    },
+    "profile": {
+        "summary": "Save and switch between named tenant connections (instance, tokens, mode).",
+        "usage": "/profile [list | save <name> | use <name> | delete <name>]",
+        "params": [
+            ("list", "Saved profiles; the active one is marked. The default."),
+            ("save", "Store the current connection under a name, and make it active."),
+            ("use", "Switch to a saved profile. The outgoing one is saved first."),
+            ("delete", "Forget a saved profile. The active connection is unchanged."),
+        ],
+        "examples": [
+            "/profile save prod",
+            "/config set instance acme-sandbox",
+            "/profile save sandbox",
+            "/profile use prod",
         ],
         "endpoint": "(local, ~/.gleancode/config.json)",
     },
@@ -262,12 +281,35 @@ DOCS: Dict[str, CommandDoc] = {
         "examples": ["/doctor"],
         "endpoint": "(local checks + POST /rest/api/v1/search probe)",
     },
+    "generate-mock-data": {
+        "summary": "Write a fictional corpus shaped like chosen sources, for mock mode demos.",
+        "usage": "/generate-mock-data --type <source>[,<source>...] [--count <n>] [--company <name>] "
+                 "[--seed <n>] [--out <file>] [--use]",
+        "params": [
+            ("--type", "Sources to generate: gdrive, confluence, jira, github, slack, outlook, "
+                       "gmail, sharepoint, notion, salesforce, or all. Comma-separate several."),
+            ("--count", "Documents per source. Default 12, at most 200."),
+            ("--company", "Fictional company name used in titles, URLs and emails. Default Northwind."),
+            ("--seed", "Change it for a different corpus; the same seed always gives the same file."),
+            ("--out", "Where to write. Default ~/.gleancode/mock-data/<types>.json."),
+            ("--use", "Point mock_corpus_path at the new file so mock mode serves it."),
+        ],
+        "examples": [
+            "/generate-mock-data --type outlook,sharepoint --use",
+            "/generate-mock-data --type all --count 30 --company Globex",
+            "/generate-mock-data --type slack --seed 7 --out ~/demo/slack.json",
+        ],
+        "endpoint": "(local, writes a JSON corpus file)",
+    },
     "history": {
-        "summary": "Show recent commands from this session.",
-        "usage": "/history [--limit <n>]",
-        "params": [("--limit", "How many entries to show. Default 20.")],
-        "examples": ["/history", "/history --limit 5"],
-        "endpoint": "(local)",
+        "summary": "Show recent commands. Saved across sessions in ~/.gleancode/history, tokens masked.",
+        "usage": "/history [--limit <n>] [--clear]",
+        "params": [
+            ("--limit", "How many entries to show. Default 20."),
+            ("--clear", "Delete the saved history, on disk and in the up-arrow buffer."),
+        ],
+        "examples": ["/history", "/history --limit 5", "/history --clear"],
+        "endpoint": "(local, ~/.gleancode/history)",
     },
 
     # ---------------- chat and search ----------------
@@ -279,30 +321,53 @@ DOCS: Dict[str, CommandDoc] = {
             ("--new", "Start a new chat thread instead of continuing the current one."),
             ("--chat-id", "Continue a specific chat id."),
             ("--agent", "Route the turn through a named agent config."),
-            ("--stream", "Request a streaming response."),
+            ("--stream", "Print the answer as it is generated, then its citations."),
         ],
         "examples": [
             "/chat \"what did engineering ship last week?\"",
             "/chat \"summarise the Q2 plan\" --new",
             "/chat \"draft an email to Alice\" --agent sales",
+            "/chat \"what changed in the release?\" --stream",
         ],
         "endpoint": "POST /rest/api/v1/chat",
     },
     "search": {
         "summary": "Search the Glean index. In mock mode, ranked against the built-in Acme corpus.",
-        "usage": "/search <query> [--page-size <n>] [--datasource <name>]",
+        "usage": "/search <query> [--page-size <n>] [--datasource <name>] [--cursor <cursor>]",
         "params": [
             ("query", "Free text query."),
             ("--page-size", "Number of results. Default from config. Capped at 10 in mock mode."),
             ("--datasource", "Restrict to a single datasource. Mock corpus has gdrive, "
                              "confluence, jira, github, slack."),
+            ("--cursor", "Start from a cursor a previous search returned. /more does this for you."),
         ],
         "examples": [
             "/search \"quarterly planning\"",
+            "/more",
             "/search \"oncall runbook\" --datasource confluence --page-size 5",
             "/search \"checkout incident\" --datasource jira",
         ],
         "endpoint": "POST /rest/api/v1/search",
+    },
+    "more": {
+        "summary": "Show the next page of results for the last /search.",
+        "usage": "/more",
+        "params": [],
+        "examples": ["/search \"incident\"", "/more"],
+        "endpoint": "POST /rest/api/v1/search (with the previous response's cursor)",
+    },
+    "chats": {
+        "summary": "List saved chats, read one, or resume one as the current conversation.",
+        "usage": "/chats [list | show <id> | resume [<id>]] [--limit <n>] [--last <n>]",
+        "params": [
+            ("list", "Saved chats, most recently updated first. The default."),
+            ("show", "Print a chat's recent messages."),
+            ("resume", "Continue a chat: your next message goes to it. With no id, the most recent."),
+            ("--limit", "How many chats to list. Default 20."),
+            ("--last", "How many messages show and resume print. Default 6."),
+        ],
+        "examples": ["/chats", "/chats show chat_seed0001", "/chats resume"],
+        "endpoint": "POST /rest/api/v1/listchats, POST /rest/api/v1/getchat",
     },
     "datasources.list": {
         "summary": "List datasources visible to the current token. "
@@ -380,10 +445,13 @@ DOCS: Dict[str, CommandDoc] = {
         "params": [
             ("agent-id", "The agent id from /agents.list."),
             ("input", "Free text task or prompt."),
-            ("--stream", "Use the streaming endpoint."),
+            ("--stream", "Print the agent's output as it is generated (POST /agents/runs/stream)."),
         ],
-        "examples": ["/agents.run agt_research \"write a market brief on AI in banking\""],
-        "endpoint": "POST /rest/api/v1/agents/runs/wait",
+        "examples": [
+            "/agents.run agt_research \"write a market brief on AI in banking\"",
+            "/agents.run agt_research \"summarise open incidents\" --stream",
+        ],
+        "endpoint": "POST /rest/api/v1/agents/runs/wait (or /agents/runs/stream with --stream)",
     },
     "tools.list": {
         "summary": "List callable tools exposed to agents.",
@@ -1117,9 +1185,9 @@ DOCS: Dict[str, CommandDoc] = {
 
 
 COMMAND_GROUPS: List[Tuple[str, List[str]]] = [
-    ("Shell",          ["help", "status", "doctor", "login", "auth", "logout", "open", "ask", "config", "mode", "mcp", "flow", "history", "clear", "exit"]),
+    ("Shell",          ["help", "status", "doctor", "login", "auth", "logout", "open", "ask", "config", "profile", "mode", "mcp", "flow", "history", "generate-mock-data", "clear", "exit"]),
     ("Glean Personal", ["personal"]),
-    ("Chat & Search",  ["chat", "search", "datasources.list", "datasources.status", "autocomplete", "recommendations", "feedback"]),
+    ("Chat & Search",  ["chat", "chats", "search", "more", "datasources.list", "datasources.status", "autocomplete", "recommendations", "feedback"]),
     ("Agents & Tools", ["agents.list", "agents.run", "tools.list", "tools.call"]),
     ("Docs & People",  ["docs.get", "docs.permissions", "entities.list", "people.get"]),
     ("Shortcuts",      ["shortcuts.list", "shortcuts.get", "shortcuts.create", "shortcuts.update", "shortcuts.delete"]),

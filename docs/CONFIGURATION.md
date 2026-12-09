@@ -10,6 +10,8 @@ Where Glean Code keeps state, how it authenticates, and every key you can set.
 | `~/.gleancode/auth.json` | OAuth tokens from browser SSO | `0o600` |
 | `~/.gleancode/personal.db` | The Glean Personal local index (see [PERSONAL.md](PERSONAL.md)) | `0o600` |
 | `~/.gleancode/flow.db` | Flow mapper capture (see [FLOW_MAPPER.md](FLOW_MAPPER.md)) | `0o600` |
+| `~/.gleancode/history` | Command history from interactive sessions, tokens masked, last 1,000 lines | `0o600` |
+| `~/.gleancode/mock-data/` | Corpora written by `/generate-mock-data` | default umask |
 
 ## Authentication
 
@@ -38,13 +40,61 @@ Tokens are stripped from the in-memory history buffer and masked on every displa
 | `oauth_client_instance` | Instance bound to a DCR-generated client ID | Managed automatically |
 | `oauth_scopes` | Space-separated OAuth scopes | Optional; defaults to Client API scopes |
 | `redirect_port` | Fixed localhost callback port | Optional |
-| `mode` | API mode | `auto` (default), `live`, `mock` |
+| `mode` | API mode | `auto` (default), `live`, `mock`, `local` |
 | `theme` | Terminal colour theme | `glean` (default), `mono`, `neon` |
 | `default_page_size` | Default result count for search and entities | Integer, default `10` |
 | `mock_corpus_path` | JSON file backing mock mode | Path; unset uses the built-in corpus |
 | `window_title` | Terminal window/tab title | `full` (default, includes the instance host), `plain` (mode only), `off` |
+| `output` | How results print | `text` (default), or `json` to act as if every command had `--json` |
+| `timeout` | Seconds to wait for each HTTP request | Integer, default `60` |
+| `max_retries` | Retries on `429`/`502`/`503`/`504` | Integer, default `3`; `0` disables |
 
-Change any key with `/config set <key> <value>`.
+Change any key with `/config set <key> <value>`. `/config list` and `/config get` mask
+literal tokens, including those inside saved profiles.
+
+## Profiles
+
+A profile is a saved connection: `instance`, `api_token`, `indexing_token`, `act_as`,
+`base_url`, `mode` and the `oauth_*` keys. The top-level keys are always the active
+connection. A profile is a named copy of them, kept in `config.json` under `profiles`, and
+`profile` holds the active profile's name.
+
+```text
+/profile save prod            # store the current connection as "prod"
+/config set instance acme-sandbox
+/config set api_token token.secure.client
+/profile save sandbox
+/profile use prod             # switch back; "sandbox" keeps its own settings
+/profile                      # list them, active one marked
+```
+
+- `use` saves the outgoing profile first, so a `/config set` made while it was active is
+  kept.
+- Display keys (`theme`, `default_page_size`, `output`, `window_title`, ...) are global.
+  They don't change when you switch.
+- Profile tokens are stored exactly like the top-level ones. Use secure refs
+  (`token.secure.client`) to keep literal tokens out of the file, as
+  [SECURE_TOKENS.md](SECURE_TOKENS.md) describes.
+- OAuth tokens from `/auth login` record the instance that issued them, and are only sent
+  to that instance. Switching to another tenant's profile falls back to that profile's API
+  token rather than sending the OAuth token to the wrong host. Sign in again with
+  `/auth login` after switching if that tenant uses SSO.
+
+## Network timeouts and retries
+
+Every live request waits up to `timeout` seconds (default 60). If Glean answers `429 Too
+Many Requests` or `503 Service Unavailable`, the request is retried up to `max_retries`
+times. Retries use exponential backoff with jitter, and honour any `Retry-After` header up
+to 30 seconds. `502` and `504` come from a gateway that may already have passed the request
+on, so they are retried only for requests that are safe to repeat: reads (`/search`,
+`/get*`, `/list*`, ...) and Indexing API upserts. They are not retried for chat turns, agent
+runs or anything that creates something. A stream is only retried if it fails before its
+first byte arrives.
+
+```text
+/config set timeout 180       # long agent runs
+/config set max_retries 0     # fail fast in CI
+```
 
 ## Modes
 

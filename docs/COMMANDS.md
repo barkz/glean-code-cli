@@ -2,6 +2,29 @@
 
 Detailed reference for every slash command in Glean Code. Looking for a quick overview? See the [command index](COMMAND_INDEX.md).
 
+## Output, exit status and scripting
+
+These apply to every command.
+
+- **`--json`** prints the command's raw API response and nothing else, ready for `jq`. A
+  command that makes no API call (`/status`, `/help`) prints its usual text instead. With
+  `--json`, `--stream` is ignored and the whole response is printed at once. `/ask`,
+  `/login`, `/auth`, `/insights`, `/flow` and `/personal` ignore `--json`, because they ask
+  for input or print their own steps. `/config set output json` makes JSON the default.
+- **Errors go to stderr.** With `--json`, an error is also printed to stdout as
+  `{"error": "<message>"}`, so a program reading stdout still sees the failure.
+- **Exit status.** When commands are piped in, Glean Code runs every line, then exits `1`
+  if any of them failed and `0` otherwise. It prints no banner, so stdout holds only
+  command output.
+- **Switch flags** (`--new`, `--stream`, `--json`, `--dry-run`, ...) never take a value, so
+  `/chat --new what changed?` sends the whole question.
+- **Numeric flags** are checked: `--limit abc` or a bare `--limit` is a usage error.
+
+```bash
+echo '/search "q2 plan" --json' | python3 -m glean_code | jq '.results[].title'
+printf '/search incident\n/bogus\n' | python3 -m glean_code; echo "exit $?"   # exit 1
+```
+
 Commands marked **Mock mode** below read from the built-in fake corpus when no credentials are configured — seventy interlinked documents spread evenly across five faux datasources (`gdrive`, `confluence`, `jira`, `github`, `slack` — 14 each). Full inventory and the people roster: [Mock Corpus](MOCK_CORPUS.md).
 
 
@@ -153,8 +176,8 @@ View or update individual configuration keys. Changes are persisted to `~/.glean
 
 | Subcommand | Description |
 | --- | --- |
-| `list` | Print the full config as key/value pairs. |
-| `get <key>` | Print the value of a single key. |
+| `list` | Print the full config as key/value pairs. Literal tokens are masked, including inside saved profiles. |
+| `get <key>` | Print the value of a single key. Literal tokens are masked. |
 | `set <key> <value>` | Update a key. See the Config keys section for valid keys and values. |
 
 ```text
@@ -164,11 +187,57 @@ View or update individual configuration keys. Changes are persisted to `~/.glean
 /config set default_page_size 20
 /config set indexing_token glean_idx_xxx
 /config set mock_corpus_path ~/demo-corpus.json
+/config set output json
+/config set timeout 120
+/config set max_retries 5
 ```
+
+`timeout` is the number of seconds to wait for each HTTP request (default `60`).
+`max_retries` is how many times to retry a `429`, `502`, `503` or `504` (default `3`; `0`
+turns retries off). See [Configuration](CONFIGURATION.md#network-timeouts-and-retries).
+Profiles are managed with [`/profile`](#profile), not `/config set`.
 
 **Output** — For `list` and `get`: the value(s). For `set`: a confirmation message.
 
 **Mock mode** — `mock_corpus_path` points offline mode at your own JSON corpus instead of the built-in Acme one; see [Bring your own corpus](MOCK_CORPUS.md#bring-your-own-corpus). Unset it with `/config set mock_corpus_path ""`.
+
+**Endpoint** — `(local, ~/.gleancode/config.json)`
+
+---
+
+#### /profile
+
+Save named connections (instance, tokens, `act_as`, mode and OAuth settings) and switch
+between them. Useful for moving between a production and a sandbox tenant, or between
+customers, without signing in again.
+
+```text
+/profile [list | save <name> | use <name> | delete <name>]
+```
+
+| Subcommand | Description |
+| --- | --- |
+| `list` | Saved profiles, the active one marked. The default. |
+| `save <name>` | Store the current connection under `name` and make it the active profile. |
+| `use <name>` | Switch to a saved profile. Any changes to the outgoing profile are saved first. |
+| `delete <name>` | Forget a saved profile. The active connection is left as it is. |
+
+```text
+/profile save prod
+/config set instance acme-sandbox
+/config set api_token token.secure.client
+/profile save sandbox
+/profile use prod
+```
+
+**Output** — Confirmation with the host, a masked token and the mode. The status bar and
+window title show the active profile.
+
+Display settings (`theme`, `default_page_size`, `output`, ...) are not part of a profile and
+don't change when you switch. Switching also clears the current chat id and the `/more`
+cursor, because both belong to the previous tenant. An OAuth token from `/auth login` is
+only sent to the instance that issued it, so switching to another tenant's profile never
+sends it there.
 
 **Endpoint** — `(local, ~/.gleancode/config.json)`
 
@@ -436,24 +505,68 @@ The `?` prefix is shorthand. Both forms are identical — `?login into acme-be.g
 
 #### /history
 
-Show commands entered during the current session.
+Show recent commands. Interactive sessions save their history to `~/.gleancode/history`
+(mode `0600`, last 1,000 commands), so `/history` and the up arrow remember earlier
+sessions. Token values are masked before anything is written: `--token`,
+`--indexing-token` and `/config set api_token|indexing_token`. Piped commands are not
+saved.
 
 ```text
-/history [--limit <n>]
+/history [--limit <n>] [--clear]
 ```
 
 | Parameter | Description |
 | --- | --- |
 | `--limit` | Maximum number of entries to show. Default `20`. |
+| `--clear` | Delete the saved history file and clear the up-arrow buffer. |
 
 ```text
 /history
 /history --limit 5
+/history --clear
 ```
 
 **Output** — A numbered list of recent commands, newest last.
 
-**Endpoint** — `(local)`
+**Endpoint** — `(local, ~/.gleancode/history)`
+
+---
+
+#### /generate-mock-data
+
+Write a fictional corpus shaped like the sources you choose, then point mock mode at it.
+Use it to demo Glean Code to an audience whose tools differ from the built-in Acme corpus,
+for example Outlook and SharePoint, or GitHub and Jira.
+
+```text
+/generate-mock-data --type <source>[,<source>...] [--count <n>] [--company <name>] [--seed <n>] [--out <file>] [--use]
+```
+
+| Parameter | Description |
+| --- | --- |
+| `--type` | One or more of `gdrive`, `confluence`, `jira`, `github`, `slack`, `outlook`, `gmail`, `sharepoint`, `notion`, `salesforce`, or `all`. Tab completes, including after a comma. |
+| `--count` | Documents per source. Default `12`, maximum `200`. |
+| `--company` | Fictional company name used in titles, URLs and email addresses. Default `Northwind`. |
+| `--seed` | The same seed and options always produce the same file. Change it for a different corpus. |
+| `--out` | Output file. Default `~/.gleancode/mock-data/<types>.json`. |
+| `--use` | Set `mock_corpus_path` to the new file so mock mode serves it straight away. |
+
+```text
+/generate-mock-data --type outlook,sharepoint --use
+/generate-mock-data --type all --count 30 --company Globex
+/generate-mock-data --type slack --seed 7 --out ~/demo/slack.json
+```
+
+**Output** — The number of documents written and where. Without `--use`, it also prints the `/config set` command that switches mock mode to the file.
+
+Each source gets its own URL shapes, document types and containers (Jira keys, Slack
+channels, SharePoint sites, ...). One set of storylines runs across all sources, so the same
+project turns up as a Jira epic, a Slack thread and a planning doc, as it would in a real
+index. Every person and company is made up, and email addresses use the reserved `.example`
+domain. The file uses the [corpus format](MOCK_CORPUS.md#file-format), so you can edit it by
+hand afterwards.
+
+**Endpoint** — `(local, writes a JSON corpus file)`
 
 ---
 
@@ -505,15 +618,16 @@ Send a message to the Glean Assistant. Continues the current thread by default; 
 | `--new` | Start a new chat thread, discarding the current thread id. |
 | `--chat-id` | Continue a specific chat thread by id. |
 | `--agent` | Route the turn through a named agent configuration. |
-| `--stream` | Request a streaming response. |
+| `--stream` | Print the answer as it is generated, then its citations. |
 
 ```text
 /chat "what did engineering ship last week?"
 /chat "summarise the Q2 plan" --new
 /chat "draft an email to Alice" --agent sales
+/chat "what changed in the release?" --stream
 ```
 
-**Output** — The assistant's response in a styled box, with cited source documents listed below. The active chat thread id is saved for subsequent `/chat` calls.
+**Output** — The assistant's response in a styled box, with cited source documents listed below. With `--stream`, the answer appears as it arrives, between two rules, and progress messages ("Searching…") are not shown. The active chat thread id is saved for subsequent `/chat` calls. [`/chats`](#chats) lists earlier chats and resumes them.
 
 **Mock mode** — Citations are ranked against the [mock corpus](MOCK_CORPUS.md), so every cited document is one `/docs.get` and `/summarize` can fetch.
 
@@ -526,7 +640,7 @@ Send a message to the Glean Assistant. Continues the current thread by default; 
 Search the Glean index and display ranked results with snippets.
 
 ```text
-/search <query> [--page-size <n>] [--datasource <name>]
+/search <query> [--page-size <n>] [--datasource <name>] [--cursor <cursor>]
 ```
 
 | Parameter | Description |
@@ -534,17 +648,72 @@ Search the Glean index and display ranked results with snippets.
 | `query` | Free-text search query. |
 | `--page-size` | Number of results to return. Defaults to `default_page_size` in config. |
 | `--datasource` | Restrict results to one datasource, e.g. `gdrive`, `slack`, `jira`, `confluence`. |
+| `--cursor` | Start from the `cursor` a previous response returned. [`/more`](#more) does this for you. |
 
 ```text
 /search "quarterly planning"
 /search "oncall runbook" --datasource confluence --page-size 5
+/more
 ```
+
+When there are more results, the list ends with `More results: /more`.
 
 **Output** — Numbered result list, each showing title, datasource, URL, a byline (author, document type, container, freshness) when the API returns metadata, and a matching text snippet.
 
 **Mock mode** — Results are ranked against the [mock corpus](MOCK_CORPUS.md): query terms score against title, tags, body, and container, `--datasource` genuinely filters (`gdrive`, `confluence`, `jira`, `github`, `slack`), and snippets come from the sentence that best matches the query. A query that matches nothing is padded with the freshest documents rather than returning empty. Page size is capped at 10.
 
 **Endpoint** — `POST /rest/api/v1/search`
+
+---
+
+#### /more
+
+Show the next page of the last `/search`. Numbering continues from the previous page.
+
+```text
+/more
+```
+
+```text
+/search "incident" --page-size 5
+/more
+```
+
+**Output** — The next page, in the same format as `/search`. Prints a note when there are no more results.
+
+**Mock mode** — Pages through the full ranked mock corpus.
+
+**Endpoint** — `POST /rest/api/v1/search` with the previous response's `cursor`
+
+---
+
+#### /chats
+
+List your saved Glean Assistant chats, read one, or resume one so your next message continues it.
+
+```text
+/chats [list | show <id> | resume [<id>]] [--limit <n>] [--last <n>]
+```
+
+| Parameter | Description |
+| --- | --- |
+| `list` | Saved chats, most recently updated first. The current chat is marked `◉`. The default. |
+| `show <id>` | Print the chat's most recent messages. |
+| `resume [<id>]` | Print the chat and make it current. Without an id, resumes the most recent chat. |
+| `--limit` | How many chats `list` shows. Default `20`. |
+| `--last` | How many messages `show` and `resume` print. Default `6`. |
+
+```text
+/chats
+/chats show chat_seed0001
+/chats resume
+```
+
+**Mock mode** — Lists the chats you started in this session, plus two fictional ones when there are none.
+
+**Local mode** — Not available: the personal index has no chat history.
+
+**Endpoint** — `POST /rest/api/v1/listchats`, `POST /rest/api/v1/getchat`
 
 ---
 
@@ -1358,14 +1527,14 @@ Run an agent by id and wait for its final output.
 | --- | --- |
 | `agent-id` | The agent id from `/agents.list`. |
 | `input` | Free-text task description or prompt for the agent. |
-| `--stream` | Use the streaming endpoint instead of waiting for the full response. |
+| `--stream` | Print the agent's output as it is generated, instead of waiting for the end. |
 
 ```text
 /agents.run agt_research "write a market brief on AI in banking"
 /agents.run agt_sales "summarise account Acme Corp" --stream
 ```
 
-**Output** — The agent's final response in a styled box.
+**Output** — The agent's final response in a styled box. With `--stream`, the output appears as it arrives, between two rules.
 
 **Endpoint** — `POST /rest/api/v1/agents/runs/wait` (or `/stream`)
 

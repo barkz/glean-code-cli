@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -229,7 +229,7 @@ class TestMcpCommand(unittest.TestCase):
 
     def _run(self, pos, flags=None):
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["mcp"](self.session, pos, flags or {})
         return buf.getvalue()
 

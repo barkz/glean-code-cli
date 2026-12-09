@@ -151,7 +151,8 @@ class AuthManager:
         except oauth.OAuthError:
             raise AuthError("token exchange failed")
 
-        tokens = token_store.tokens_from_response(payload)
+        tokens = token_store.tokens_from_response(
+            payload, instance=normalize_instance_host(self.config.instance))
         token_store.save_tokens(tokens)
         return self.get_status()
 
@@ -176,6 +177,8 @@ class AuthManager:
         """
         tokens = token_store.load_tokens()
         if tokens is None:
+            return None
+        if not self._bound_to_current_instance(tokens):
             return None
         if not token_store.is_expired(tokens.expires_at):
             return tokens.access_token
@@ -204,7 +207,8 @@ class AuthManager:
                 scopes=scopes,
             )
             new_tokens = token_store.tokens_from_response(
-                payload, prior_refresh_token=tokens.refresh_token
+                payload, prior_refresh_token=tokens.refresh_token,
+                instance=tokens.instance or current_instance,
             )
             token_store.save_tokens(new_tokens)
             return new_tokens.access_token
@@ -212,9 +216,24 @@ class AuthManager:
             _last_failed_refresh_at = time.time()
             return None
 
+    def _bound_to_current_instance(self, tokens: "token_store.Tokens") -> bool:
+        """True when the stored tokens belong to the configured instance.
+
+        Tokens record the host that issued them. Older token files don't, so
+        for those the dynamically registered client's instance stands in; with
+        neither recorded there is nothing to compare, and the token is used as
+        it always was.
+        """
+        bound = tokens.instance or getattr(self.config, "oauth_client_instance", None)
+        if not bound:
+            return True
+        return bound == normalize_instance_host(self.config.instance)
+
     def get_status(self) -> AuthStatus:
         tokens = token_store.load_tokens()
-        if tokens is None:
+        if tokens is None or not self._bound_to_current_instance(tokens):
+            # Tokens for another instance are never sent here (see
+            # current_access_token), so for this instance we are signed out.
             return AuthStatus(authenticated=False, server_url=_server_root_from_instance(self.config.instance))
         return AuthStatus(
             authenticated=True,

@@ -23,7 +23,11 @@ class TestConfigDefaults(unittest.TestCase):
         self.assertEqual(c.mode, "auto")
         self.assertEqual(c.theme, "glean")
         self.assertEqual(c.default_page_size, 10)
-        self.assertEqual(c.history, [])
+        self.assertEqual(c.output, "text")
+        self.assertEqual(c.timeout, 60)
+        self.assertEqual(c.max_retries, 3)
+        self.assertIsNone(c.profile)
+        self.assertEqual(c.profiles, {})
 
     def test_to_dict_includes_all_fields(self):
         c = Config(instance="test.glean.com", api_token="tok123")
@@ -34,10 +38,20 @@ class TestConfigDefaults(unittest.TestCase):
         self.assertIn("theme", d)
         self.assertIn("default_page_size", d)
 
-    def test_history_default_is_empty_list_not_shared(self):
+    def test_profiles_default_is_a_fresh_dict_not_shared(self):
         a, b = Config(), Config()
-        a.history.append("cmd")
-        self.assertEqual(b.history, [])
+        a.profiles["x"] = {}
+        self.assertEqual(b.profiles, {})
+
+    def test_a_legacy_history_key_is_ignored_on_load(self):
+        # The unused `history` field was removed; old config files still carry it.
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text('{"instance": "acme", "history": ["/search q"]}')
+            with patch("glean_code.config.CONFIG_PATH", path):
+                c = Config.load()
+        self.assertEqual(c.instance, "acme")
+        self.assertFalse(hasattr(c, "history"))
 
 
 class TestConfigLoad(unittest.TestCase):

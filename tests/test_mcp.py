@@ -144,6 +144,11 @@ class TestMockLabelling(unittest.TestCase):
         self.mock_client.agents_search.return_value = {
             "agents": [{"id": "a1", "name": "A", "description": "d"}]}
         self.mock_client.agent_run.return_value = {"runId": "r1", "output": "done"}
+        self.mock_client.get_documents.return_value = {"documents": [
+            {"title": "D", "url": "u", "body": {"textContent": "text"}}]}
+        self.mock_client.person.return_value = {"name": "Ada", "email": "a@x"}
+        self.mock_client.tools_list.return_value = {"tools": [{"name": "t"}]}
+        self.mock_client.tools_call.return_value = {"result": "ok"}
 
     def tearDown(self):
         self._patcher.stop()
@@ -154,6 +159,10 @@ class TestMockLabelling(unittest.TestCase):
             "chat": lambda: glean_mcp.chat("hi"),
             "list_agents": glean_mcp.list_agents,
             "run_agent": lambda: glean_mcp.run_agent("a1", "go"),
+            "read_document": lambda: glean_mcp.read_document("u"),
+            "get_person": lambda: glean_mcp.get_person("a@x"),
+            "list_tools": glean_mcp.list_tools,
+            "call_tool": lambda: glean_mcp.call_tool("t", {}),
         }
         with self._with_mode("mock"):
             for name, call in calls.items():
@@ -363,6 +372,97 @@ class TestMcpListAgents(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# read_document, get_person, list_tools, call_tool
+# ---------------------------------------------------------------------------
+
+class TestMcpDocumentsPeopleTools(unittest.TestCase):
+    def setUp(self):
+        self.mock_client = _client_mock()
+        self._patcher = patch.object(glean_mcp, "_client", self.mock_client)
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+
+    def test_read_document_by_url_asks_for_content(self):
+        self.mock_client.get_documents.return_value = {"documents": [
+            {"title": "Plan", "url": "https://x/plan", "datasource": "gdrive",
+             "body": {"textContent": "The plan text."}}]}
+        out = glean_mcp.read_document("https://x/plan")
+        self.mock_client.get_documents.assert_called_once_with(
+            urls=["https://x/plan"], ids=None, include_content=True)
+        self.assertIn("The plan text.", out)
+        self.assertIn("gdrive", out)
+
+    def test_read_document_by_id(self):
+        self.mock_client.get_documents.return_value = {"documents": []}
+        glean_mcp.read_document("doc_123")
+        self.mock_client.get_documents.assert_called_once_with(
+            urls=None, ids=["doc_123"], include_content=True)
+
+    def test_read_document_accepts_the_spec_map_shape(self):
+        # Live /getdocuments returns {documents: {<id>: Document}} with fullTextList.
+        self.mock_client.get_documents.return_value = {"documents": {
+            "doc_1": {"title": "T", "content": {"fullTextList": ["line one", "line two"]}}}}
+        out = glean_mcp.read_document("doc_1")
+        self.assertIn("line one\nline two", out)
+
+    def test_read_document_truncates(self):
+        self.mock_client.get_documents.return_value = {"documents": [
+            {"title": "T", "body": {"textContent": "x" * 50}}]}
+        out = glean_mcp.read_document("d", max_chars=10)
+        self.assertIn("[truncated at 10 characters]", out)
+
+    def test_read_document_reports_a_per_document_error(self):
+        self.mock_client.get_documents.return_value = {"documents": {"d": {"error": "NOT_FOUND"}}}
+        self.assertIn("NOT_FOUND", glean_mcp.read_document("d"))
+
+    def test_read_document_not_found(self):
+        self.mock_client.get_documents.return_value = {"documents": []}
+        self.assertIn("No document found", glean_mcp.read_document("d"))
+
+    def test_get_person_reads_the_spec_shape(self):
+        self.mock_client.person.return_value = {"results": [{
+            "name": "Ada Lovelace",
+            "metadata": {"title": "Staff Engineer", "department": "Platform",
+                         "email": "ada@x", "manager": {"name": "Grace"}}}]}
+        out = glean_mcp.get_person("ada@x")
+        for want in ("Ada Lovelace", "Staff Engineer", "Platform", "manager: Grace"):
+            self.assertIn(want, out)
+
+    def test_get_person_reads_the_mock_shape(self):
+        self.mock_client.person.return_value = {"name": "Priya", "email": "p@x",
+                                                "title": "Director"}
+        self.assertIn("Director", glean_mcp.get_person("p@x"))
+
+    def test_get_person_not_found(self):
+        self.mock_client.person.return_value = {"results": []}
+        self.assertIn("No person found", glean_mcp.get_person("z@x"))
+
+    def test_list_and_call_tools(self):
+        self.mock_client.tools_list.return_value = {"tools": [
+            {"name": "create_doc", "description": "Create a document."}]}
+        self.assertIn("create_doc", glean_mcp.list_tools())
+        self.mock_client.tools_call.return_value = {"result": "created"}
+        out = glean_mcp.call_tool("create_doc", {"title": "x"})
+        self.mock_client.tools_call.assert_called_once_with("create_doc", {"title": "x"})
+        self.assertIn("created", out)
+
+    def test_call_tool_defaults_to_no_parameters(self):
+        self.mock_client.tools_call.return_value = {}
+        glean_mcp.call_tool("ping")
+        self.mock_client.tools_call.assert_called_once_with("ping", {})
+
+    def test_errors_are_returned_not_raised(self):
+        from glean_code.client import GleanError
+        for name in ("get_documents", "person", "tools_list", "tools_call"):
+            getattr(self.mock_client, name).side_effect = GleanError("boom")
+        for out in (glean_mcp.read_document("d"), glean_mcp.get_person("e"),
+                    glean_mcp.list_tools(), glean_mcp.call_tool("t")):
+            self.assertTrue(out.startswith("Error: boom"))
+
+
+# ---------------------------------------------------------------------------
 # run_agent tool
 # ---------------------------------------------------------------------------
 
@@ -383,13 +483,17 @@ class TestMcpRunAgent(unittest.TestCase):
         result = glean_mcp.run_agent("agt_1", "summarise market")
         self.assertIn("The market grew 20%.", result)
 
-    def test_includes_run_id(self):
+    def test_reads_spec_shaped_messages(self):
         self.mock_client.agent_run.return_value = {
-            "output": "done",
-            "runId": "run_xyz",
+            "run": {"agent_id": "agt_1", "status": "SUCCESS"},
+            "messages": [
+                {"role": "USER", "content": [{"type": "text", "text": "task"}]},
+                {"role": "GLEAN_AI", "content": [{"type": "text", "text": "All done."}]},
+            ],
         }
         result = glean_mcp.run_agent("agt_1", "task")
-        self.assertIn("run_xyz", result)
+        self.assertIn("All done.", result)
+        self.assertIn("SUCCESS", result)
 
     def test_empty_output_falls_back_to_json_dump(self):
         self.mock_client.agent_run.return_value = {"status": "ok", "runId": "r1"}

@@ -16,6 +16,35 @@ For what Glean Code is and how to run it, see the [README](README.md).
 
 ### Added
 
+- **`--json` on every command**, and `/config set output json` to make it the default. Prints
+  the command's raw API response and nothing else. Errors go to stderr and also to stdout as
+  `{"error": ...}`. Commands with no API call print their usual text.
+- **Exit codes for piped runs.** Every line runs, then the process exits `1` if any line
+  failed. Piped runs print no banner, and errors go to stderr, so stdout holds only
+  results.
+- **Streaming that works.** `/chat --stream` and `/agents.run --stream` print text as it
+  arrives. Before this, `--stream` failed in live mode: `/chat` streams newline-delimited
+  JSON and `/agents/runs/stream` streams server-sent events, and both were parsed as a
+  single JSON document. Mock mode streams the same shapes in chunks.
+- **Retries and a configurable timeout.** `timeout` (default 60s) and `max_retries`
+  (default 3) config keys. `429` and `503` are retried with jittered exponential backoff
+  and `Retry-After` is honoured; `502` and `504` are retried only for requests that are safe
+  to repeat. A response that isn't JSON is now a clear error instead of a traceback.
+- **`/more` and `/search --cursor`** page through results using the API's `cursor` and
+  `hasMoreResults`. Mock mode pages through the whole ranked corpus.
+- **`/chats`**: list saved chats (`/listchats`), read one, or `resume` it so the next
+  message continues it (`/getchat`).
+- **`/profile`**: save, switch between and delete named tenant connections. The status bar
+  and window title show the active profile.
+- **Persistent history.** Interactive commands are saved to `~/.gleancode/history` (`0600`,
+  last 1,000, tokens masked) and loaded into `/history` and the up arrow. Readline's own
+  copy of a line is replaced with the masked version. `/history --clear` deletes it.
+- **`/generate-mock-data --type <source>[,...]`** writes a deterministic fictional corpus
+  for any of ten source types (adding `outlook`, `gmail`, `sharepoint`, `notion` and
+  `salesforce`). `--use` switches mock mode to it. `--type` tab-completes.
+- **Four MCP tools:** `read_document`, `get_person`, `list_tools` and `call_tool`. Agents
+  could find documents but not read them.
+
 - **Glean Personal (`/personal`)** — a portable local content index. `/personal index
   <folder>` walks a directory and indexes it into `~/.gleancode/personal.db` (`0600`):
   `.txt`, `.md`, `.markdown`, `.html`, `.json`, plus `.docx`, `.xlsx` and `.pptx`, which are
@@ -53,6 +82,21 @@ For what Glean Code is and how to run it, see the [README](README.md).
   content is real but its scope is only the folders the user indexed, and an agent cannot
   otherwise tell which index answered.
 ### Fixed
+
+- `/agents.run` read an `output` key that the API does not return, so a live run printed
+  raw JSON. It now reads the spec's `messages[].content[].text`, and the mock returns that
+  shape too (`AgentRunWaitResponse`).
+- Switch flags swallowed the next word: `/chat --new what changed?` sent only "changed?".
+  Flags in `BOOLEAN_FLAGS` no longer take a value.
+- A bad numeric flag (`--limit abc`) crashed with "Unhandled error", and a bare `--limit`
+  was read as `1`. Both are now usage errors.
+- `/config get api_token` printed a literal token in full. It is now masked like
+  `/config list`.
+- An OAuth access token was sent to whichever instance was configured. Tokens now record
+  the instance that issued them and are never sent to another one, which matters once
+  `/profile` makes switching tenants a single command.
+- `Config.history` was saved to `config.json` but never read or written. Removed; old
+  files that still have it load normally.
 
 Eight defects found by reviewing the Glean Personal branch before merge, each
 verified by running the code rather than reading it:
