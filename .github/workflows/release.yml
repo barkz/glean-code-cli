@@ -19,7 +19,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check 0.2.<PR>
         env:
           PR: ${{ github.event.pull_request.number }}
@@ -42,15 +42,22 @@ jobs:
         # 3.9 is the documented floor (ships with macOS); 3.13 is the ceiling we claim.
         os: [ubuntu-latest]
         python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        exclude:
+          # ubuntu-latest is 26.04, for which actions/python-versions publishes
+          # no 3.9 build; 24.04 still has one, so the floor stays tested there.
+          - os: ubuntu-latest
+            python: "3.9"
         include:
+          - os: ubuntu-24.04
+            python: "3.9"
           # The installer's macOS app-bundle path only really exercises on macOS.
           - os: macos-latest
             python: "3.12"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
@@ -78,7 +85,7 @@ jobs:
             echo "::error::working tree dirty after build"; git status --short; exit 1
           fi
 
-      # One leg only — actions/upload-artifact@v4 rejects a second upload under
+      # One leg only — actions/upload-artifact@v7 rejects a second upload under
       # the same name, and the zipapp is identical across the matrix anyway.
       - name: Build the downloadable zipapp
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
@@ -93,7 +100,7 @@ jobs:
 
       - name: Upload glean-code.pyz
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: glean-code-pyz
           path: ${{ runner.temp }}/glean-code.pyz
@@ -111,9 +118,9 @@ jobs:
     permissions:
       contents: write        # required to create a release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
