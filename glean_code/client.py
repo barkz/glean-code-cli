@@ -25,13 +25,18 @@ Endpoints covered (all POST unless noted):
   /createcollection          Create a collection
   /listpins                  List pinned results
   /pin                       Create a pinned result
+  /listchats                 List the user's saved chats
+  /getchat                   Fetch one chat, with its messages
 """
 from __future__ import annotations
 
+import email.utils
 import json
+import random
+import socket
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 try:
     import urllib.request
@@ -56,9 +61,227 @@ class GleanError(Exception):
     pass
 
 
+# ---------------- retries ----------------
+
+# 429 and 503 mean the server declined the request, so sending it again cannot
+# apply a write twice. 502 and 504 come from a gateway that may have passed the
+# request on before failing, so they are retried only for requests that are
+# safe to repeat.
+RETRY_ALWAYS = frozenset({429, 503})
+RETRY_IF_IDEMPOTENT = frozenset({502, 504})
+MAX_BACKOFF_SECONDS = 30.0
+
+# Client API paths that only read. Everything else (chat turns, agent runs,
+# creates, feedback, tool calls) is treated as a write.
+_READ_PREFIXES = (
+    "/search", "/autocomplete", "/recommendations", "/agents/search",
+    "/get", "/list", "/people", "/insights", "/messages", "/summarize",
+)
+
+# Patched by tests so retry paths run instantly.
+_sleep = time.sleep
+
+
+def _is_idempotent(method: str, path: str, surface: str) -> bool:
+    if method in ("GET", "DELETE"):
+        return True
+    if surface == "indexing":
+        # Indexing writes are upserts keyed by id; rotating the token is the
+        # exception, because a second rotation invalidates the first.
+        return path != "/rotatetoken"
+    return path.startswith(_READ_PREFIXES)
+
+
+def _retry_delay(attempt: int, retry_after: Optional[str]) -> float:
+    """Seconds to wait before retry `attempt` (0-based).
+
+    Honours Retry-After (seconds or an HTTP date), else exponential backoff
+    with jitter so many clients throttled at once don't retry in lockstep.
+    """
+    if retry_after:
+        try:
+            return min(max(0.0, float(retry_after)), MAX_BACKOFF_SECONDS)
+        except ValueError:
+            try:
+                when = email.utils.parsedate_to_datetime(retry_after)
+                return min(max(0.0, when.timestamp() - time.time()), MAX_BACKOFF_SECONDS)
+            except (TypeError, ValueError, OverflowError):
+                pass
+    base = min(MAX_BACKOFF_SECONDS, 0.5 * (2 ** attempt))
+    return base / 2 + random.uniform(0, base / 2)
+
+
+def _read_body(resp, label: str) -> str:
+    """The whole response body, with a read timeout reported as a GleanError."""
+    try:
+        return resp.read().decode("utf-8")
+    except (TimeoutError, socket.timeout, OSError) as e:
+        raise GleanError(f"Reading the response from {label} failed: {e}") from None
+
+
+# ---------------- streaming helpers ----------------
+
+def _parse_stream_line(raw: bytes) -> Optional[Dict[str, Any]]:
+    """One line of a streamed response -> its JSON object, or None to skip.
+
+    /chat streams newline-delimited JSON; /agents/runs/stream uses server-sent
+    events, where the JSON rides on `data:` lines between `id:`/`event:` lines.
+    Both arrive here, so one reader serves both endpoints.
+    """
+    line = raw.decode("utf-8", "replace").strip()
+    if not line or line.startswith((":", "id:", "event:", "retry:")):
+        return None
+    if line.startswith("data:"):
+        line = line[5:].strip()
+        if not line or line == "[DONE]":
+            return None
+    try:
+        parsed = json.loads(line)
+    except json.JSONDecodeError:
+        raise GleanError(f"Malformed line in streamed response: {line[:120]}") from None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def stream_text(event: Dict[str, Any]) -> str:
+    """The user-visible text an event adds: assistant content, not progress.
+
+    Handles both message shapes: chat's author/fragments/messageType and the
+    agents API's role/content.
+    """
+    out: List[str] = []
+    for m in event.get("messages") or []:
+        if "content" in m:  # agents API
+            if m.get("role", "GLEAN_AI") == "USER":
+                continue
+            out.extend(c.get("text", "") for c in m.get("content") or []
+                       if isinstance(c, dict))
+            continue
+        if m.get("author") == "USER":
+            continue
+        if m.get("messageType") not in (None, "CONTENT"):
+            continue  # UPDATE/DEBUG/... are progress, not the answer
+        out.extend(f.get("text", "") for f in m.get("fragments") or []
+                   if isinstance(f, dict))
+    return "".join(out)
+
+
+def stream_citations(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Citations in an event: the per-message list and inline fragment ones."""
+    cites: List[Dict[str, Any]] = []
+    for m in event.get("messages") or []:
+        cites.extend(m.get("citations") or [])
+        for f in m.get("fragments") or []:
+            if isinstance(f, dict) and isinstance(f.get("citation"), dict):
+                cites.append(f["citation"])
+    return cites
+
+
+def merge_stream(events: List[Dict[str, Any]], kind: str = "chat") -> Dict[str, Any]:
+    """Fold streamed events into one response, shaped like the non-stream reply.
+
+    kind="chat" gives a ChatResponse; kind="agent" an AgentRunWaitResponse.
+    This is what flow capture and --json see, so a streamed call records the
+    same thing a waited one would.
+    """
+    text = "".join(stream_text(e) for e in events)
+    if kind == "agent":
+        merged: Dict[str, Any] = {"messages": [
+            {"role": "GLEAN_AI", "content": [{"type": "text", "text": text}]}]}
+        for e in events:
+            if e.get("run"):
+                merged["run"] = e["run"]
+        return merged
+    cites: List[Dict[str, Any]] = []
+    seen = set()
+    for e in events:
+        for c in stream_citations(e):
+            key = json.dumps(c.get("sourceDocument", c), sort_keys=True, default=str)
+            if key not in seen:
+                seen.add(key)
+                cites.append(c)
+    merged = {"messages": [{"author": "GLEAN_AI", "messageType": "CONTENT",
+                            "fragments": [{"text": text}], "citations": cites}]}
+    for e in events:
+        if e.get("chatId"):
+            merged["chatId"] = e["chatId"]
+    return merged
+
+
+def agent_output_text(resp: Dict[str, Any]) -> str:
+    """The final answer of an agent run, from either response shape.
+
+    The spec's AgentRunWaitResponse carries `messages` with role/content;
+    `output` is accepted too so a response from an older mock still renders.
+    """
+    if isinstance(resp.get("output"), str):
+        return resp["output"]
+    texts = []
+    for m in resp.get("messages") or []:
+        if m.get("role", "GLEAN_AI") == "USER":
+            continue
+        texts.extend(c.get("text", "") for c in m.get("content") or []
+                     if isinstance(c, dict) and c.get("text"))
+    return "\n\n".join(texts)
+
+
 class GleanClient:
     def __init__(self, config: Config):
         self.config = config
+        # When a list, every response is appended to it. --json sets this to
+        # print exactly what the API returned rather than the rendered view.
+        self.recorded: Optional[List[Dict[str, Any]]] = None
+
+    def _record(self, resp: Any) -> Any:
+        if self.recorded is not None:
+            self.recorded.append(resp)
+        return resp
+
+    def _timeout(self) -> float:
+        try:
+            value = float(self.config.timeout)
+        except (TypeError, ValueError, AttributeError):
+            return 60.0
+        return value if value > 0 else 60.0
+
+    def _max_retries(self) -> int:
+        try:
+            return max(0, int(self.config.max_retries))
+        except (TypeError, ValueError, AttributeError):
+            return 3
+
+    def _open(self, req: "urllib.request.Request", path: str, label: str,
+              surface: str = "client"):
+        """urlopen with retries. Returns the open response; caller closes it.
+
+        Only the opening is retried. A stream that fails midway is not
+        replayed, because the caller has already shown part of it.
+        """
+        idempotent = _is_idempotent(req.get_method(), path, surface)
+        retries = self._max_retries()
+        attempt = 0
+        while True:
+            try:
+                return urllib.request.urlopen(req, timeout=self._timeout())
+            except urllib.error.HTTPError as e:
+                retryable = e.code in RETRY_ALWAYS or (
+                    idempotent and e.code in RETRY_IF_IDEMPOTENT)
+                if retryable and attempt < retries:
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    e.close()
+                    _sleep(_retry_delay(attempt, retry_after))
+                    attempt += 1
+                    continue
+                body_text = e.read().decode("utf-8", "replace")
+                tried = f" after {attempt + 1} attempts" if attempt else ""
+                raise GleanError(f"HTTP {e.code} from {label}{tried}: {body_text}") from None
+            except urllib.error.URLError as e:
+                raise GleanError(f"Network error calling {label}: {e.reason}") from None
+            except (TimeoutError, socket.timeout):
+                # socket.timeout only became an alias of TimeoutError in 3.10.
+                raise GleanError(
+                    f"Timed out after {self._timeout():g}s calling {label}. "
+                    "Raise it with /config set timeout <seconds>."
+                ) from None
 
     # ---------------- low level ----------------
 
@@ -97,7 +320,7 @@ class GleanClient:
         if self.config.effective_mode == "local":
             resp = _local_response(path, body)
             self._capture(path, body, resp)
-            return resp
+            return self._record(resp)
         if self.config.effective_mode == "mock":
             mock_corpus.use_path(self.config.mock_corpus_path)
             try:
@@ -105,8 +328,26 @@ class GleanClient:
             except mock_corpus.CorpusError as e:
                 raise GleanError(str(e)) from None
             self._capture(path, body, resp)
-            return resp
+            return self._record(resp)
 
+        req = self._client_request(path, body, query, method)
+        with self._open(req, path, path) as resp:
+            raw = _read_body(resp, path)
+        if not raw:
+            return self._record({})
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            raise GleanError(
+                f"{path} returned a response that is not JSON: {raw[:200]}"
+            ) from None
+        self._capture(path, body, parsed)
+        return self._record(parsed)
+
+    def _client_request(self, path: str, body: Dict[str, Any],
+                        query: Optional[Dict[str, Any]] = None,
+                        method: str = "POST",
+                        accept: str = "application/json") -> "urllib.request.Request":
         base = self.config.effective_base_url
         if not base:
             raise GleanError("No base URL configured. Run /login or /config set instance <name>.")
@@ -117,20 +358,51 @@ class GleanClient:
                 url += "?" + urllib.parse.urlencode(pairs, doseq=True)
         # GET endpoints must not carry a body, or the server rejects the request.
         data = None if method == "GET" else json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
+        headers = self._headers()
+        headers["Accept"] = accept
+        return urllib.request.Request(url, data=data, headers=headers, method=method)
+
+    def _post_stream(self, path: str, body: Dict[str, Any],
+                     kind: str = "chat") -> Iterator[Dict[str, Any]]:
+        """Call a streaming Client API endpoint, yielding each event as it lands.
+
+        Mock and local modes yield the same shapes in chunks, so a renderer
+        written against a live stream also works offline. Once the stream is
+        drained, the merged response goes to flow capture and --json, exactly
+        as a non-streamed call's would.
+        """
+        events: List[Dict[str, Any]] = []
+        mode = self.config.effective_mode
+        if mode == "local":
+            source: Iterator[Dict[str, Any]] = iter([_local_response(path, body)])
+        elif mode == "mock":
+            mock_corpus.use_path(self.config.mock_corpus_path)
+            source = _mock_stream(path, body)
+        else:
+            source = self._live_stream(path, body)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                raw = resp.read().decode("utf-8")
-                if not raw:
-                    return {}
-                parsed = json.loads(raw)
-                self._capture(path, body, parsed)
-                return parsed
-        except urllib.error.HTTPError as e:
-            body_text = e.read().decode("utf-8", "replace")
-            raise GleanError(f"HTTP {e.code} from {path}: {body_text}") from None
-        except urllib.error.URLError as e:
-            raise GleanError(f"Network error calling {path}: {e.reason}") from None
+            for event in source:
+                events.append(event)
+                yield event
+        except mock_corpus.CorpusError as e:
+            # _mock_stream is a generator, so a bad corpus file only surfaces
+            # on the first iteration, here rather than where it was created.
+            raise GleanError(str(e)) from None
+        merged = merge_stream(events, kind=kind)
+        self._capture(path, body, merged)
+        self._record(merged)
+
+    def _live_stream(self, path: str, body: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        req = self._client_request(path, body,
+                                   accept="application/json, text/event-stream")
+        with self._open(req, path, path) as resp:
+            try:
+                for raw in resp:
+                    event = _parse_stream_line(raw)
+                    if event is not None:
+                        yield event
+            except (urllib.error.URLError, OSError) as e:
+                raise GleanError(f"Stream from {path} was interrupted: {e}") from None
 
     # ---------------- indexing API (low level) ----------------
 
@@ -163,7 +435,7 @@ class GleanClient:
                 "No indexing token set. Add one with: /config set indexing_token <token-or-secure-ref>"
             )
         if self.config.effective_mode == "mock":
-            return _mock_indexing_response(path, body or {}, method=method)
+            return self._record(_mock_indexing_response(path, body or {}, method=method))
         if not base:
             raise GleanError("No instance configured for indexing API calls.")
         url = f"{base}{path}"
@@ -171,15 +443,14 @@ class GleanClient:
         req = urllib.request.Request(
             url, data=data, headers=self._indexing_headers(), method=method
         )
+        with self._open(req, path, f"indexing{path}", surface="indexing") as resp:
+            raw = _read_body(resp, f"indexing{path}")
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as e:
-            body_text = e.read().decode("utf-8", "replace")
-            raise GleanError(f"HTTP {e.code} from indexing{path}: {body_text}") from None
-        except urllib.error.URLError as e:
-            raise GleanError(f"Network error calling indexing{path}: {e.reason}") from None
+            return self._record(json.loads(raw) if raw else {})
+        except json.JSONDecodeError:
+            raise GleanError(
+                f"indexing{path} returned a response that is not JSON: {raw[:200]}"
+            ) from None
 
     def datasource_status(self, datasource: str) -> Dict[str, Any]:
         """POST /api/index/v1/debug/{datasource}/status — beta endpoint."""
@@ -374,9 +645,10 @@ class GleanClient:
 
     # ---------------- chat ----------------
 
-    def chat(self, message: str, chat_id: Optional[str] = None,
-             agent: Optional[str] = None, stream: bool = False) -> Dict[str, Any]:
-        body = {
+    @staticmethod
+    def _chat_body(message: str, chat_id: Optional[str], agent: Optional[str],
+                   stream: bool) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
             "messages": [{"author": "USER", "messageType": "CONTENT",
                           "fragments": [{"text": message}]}],
             "stream": stream,
@@ -385,14 +657,36 @@ class GleanClient:
             body["chatId"] = chat_id
         if agent:
             body["agentConfig"] = {"agent": agent}
-        return self._post("/chat", body)
+        return body
+
+    def chat(self, message: str, chat_id: Optional[str] = None,
+             agent: Optional[str] = None) -> Dict[str, Any]:
+        return self._post("/chat", self._chat_body(message, chat_id, agent, False))
+
+    def chat_stream(self, message: str, chat_id: Optional[str] = None,
+                    agent: Optional[str] = None) -> Iterator[Dict[str, Any]]:
+        """Yield ChatResponse lines as /chat streams them (stream: true)."""
+        return self._post_stream("/chat", self._chat_body(message, chat_id, agent, True),
+                                 kind="chat")
+
+    def list_chats(self) -> Dict[str, Any]:
+        """POST /listchats — the user's saved chats, newest first."""
+        return self._post("/listchats", {})
+
+    def get_chat(self, chat_id: str) -> Dict[str, Any]:
+        """POST /getchat — one chat with its message history."""
+        return self._post("/getchat", {"id": chat_id})
 
     # ---------------- search ----------------
 
     def search(self, query: str, page_size: int = 10,
                datasource: Optional[str] = None,
-               request_options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               request_options: Optional[Dict[str, Any]] = None,
+               cursor: Optional[str] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {"query": query, "pageSize": page_size}
+        if cursor:
+            # From a previous response's `cursor`; fetches the next page.
+            body["cursor"] = cursor
         if datasource:
             body["requestOptions"] = {"datasourceFilter": datasource}
         if request_options:
@@ -474,9 +768,14 @@ class GleanClient:
         # The API filters agents by name; `query` is the CLI's flag name.
         return self._post("/agents/search", {"name": query or ""})
 
-    def agent_run(self, agent_id: str, input: str, stream: bool = False) -> Dict[str, Any]:
-        path = "/agents/runs/stream" if stream else "/agents/runs/wait"
-        return self._post(path, {"agent_id": agent_id, "input": input})
+    def agent_run(self, agent_id: str, input: str) -> Dict[str, Any]:
+        """POST /agents/runs/wait — block until the run finishes."""
+        return self._post("/agents/runs/wait", {"agent_id": agent_id, "input": input})
+
+    def agent_run_stream(self, agent_id: str, input: str) -> Iterator[Dict[str, Any]]:
+        """POST /agents/runs/stream — yield server-sent events as the agent works."""
+        return self._post_stream("/agents/runs/stream",
+                                 {"agent_id": agent_id, "input": input}, kind="agent")
 
     def tools_list(self, tool_names: Optional[List[str]] = None) -> Dict[str, Any]:
         # GET, per the spec — the optional filter is a query parameter.
@@ -491,12 +790,16 @@ class GleanClient:
     # ---------------- documents and people ----------------
 
     def get_documents(self, ids: Optional[List[str]] = None,
-                      urls: Optional[List[str]] = None) -> Dict[str, Any]:
+                      urls: Optional[List[str]] = None,
+                      include_content: bool = False) -> Dict[str, Any]:
         body: Dict[str, Any] = {}
         if ids:
             body["documentSpecs"] = [{"id": i} for i in ids]
         elif urls:
             body["documentSpecs"] = [{"url": u} for u in urls]
+        if include_content:
+            # Live Glean omits document text unless it is asked for.
+            body["includeFields"] = ["DOCUMENT_CONTENT"]
         return self._post("/getdocuments", body)
 
     def document_permissions(self, doc_id: str) -> Dict[str, Any]:
@@ -770,25 +1073,119 @@ def _local_response(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+# Chats created in mock mode this process, so /chats can list and reopen them.
+# Two fictional chats are seeded so the list is never empty on a first run.
+_MOCK_CHATS: Dict[str, Dict[str, Any]] = {}
+
+_MOCK_CURSOR_PREFIX = "mock:"
+
+
+def _seed_mock_chats() -> None:
+    if _MOCK_CHATS:
+        return
+    now = int(time.time())
+    for i, (cid, name, q) in enumerate((
+        ("chat_seed0001", "Quarterly planning deadlines", "When do planning commitments lock?"),
+        ("chat_seed0002", "On-call handoff", "What does the on-call handoff checklist cover?"),
+    )):
+        _MOCK_CHATS[cid] = {
+            "id": cid, "name": name,
+            "createTime": now - 86400 * (i + 2), "updateTime": now - 86400 * (i + 1),
+            "messages": [
+                {"author": "USER", "messageType": "CONTENT", "fragments": [{"text": q}]},
+                _mock_chat_answer(q),
+            ],
+        }
+
+
+def _mock_chat_answer(q: str) -> Dict[str, Any]:
+    cites = mock_corpus.citations(q, 3)
+    titles = ", ".join(c["sourceDocument"]["title"] for c in cites)
+    return {
+        "author": "GLEAN_AI",
+        "messageType": "CONTENT",
+        "fragments": [{"text":
+            f"[mock] You asked: {q}\n\n"
+            f"Drawing on {len(cites)} documents from the {mock_corpus.COMPANY} index "
+            f"({titles}), here is a simulated answer. Configure a real token with "
+            f"/login — or sign in with /auth login — to hit live Glean."}],
+        "citations": cites,
+    }
+
+
+def _mock_chat(body: Dict[str, Any]) -> Dict[str, Any]:
+    q = body["messages"][-1]["fragments"][0]["text"]
+    chat_id = body.get("chatId") or f"chat_{uuid.uuid4().hex[:8]}"
+    answer = _mock_chat_answer(q)
+    now = int(time.time())
+    entry = _MOCK_CHATS.setdefault(chat_id, {
+        "id": chat_id, "name": q[:60], "createTime": now, "messages": []})
+    entry["updateTime"] = now
+    _MOCK_CHATS[chat_id] = _MOCK_CHATS.pop(chat_id)  # most recently touched last
+    entry["messages"] += [
+        {"author": "USER", "messageType": "CONTENT", "fragments": [{"text": q}]}, answer]
+    return {"chatId": chat_id, "messages": [answer]}
+
+
+def _mock_agent_text(body: Dict[str, Any]) -> str:
+    return (f"[mock agent {body.get('agent_id')}] Finished task: "
+            f"{(body.get('input') or '')[:60]}...")
+
+
+def _mock_stream(path: str, body: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+    """The mock answer, cut into word-sized events shaped like a live stream."""
+    if path == "/chat":
+        full = _mock_chat(body)
+        msg = full["messages"][0]
+        words = msg["fragments"][0]["text"].split(" ")
+        for i, word in enumerate(words):
+            time.sleep(0.01)
+            piece = word if i == 0 else " " + word
+            yield {"chatId": full["chatId"], "messages": [{
+                "author": "GLEAN_AI", "messageType": "CONTENT",
+                "fragments": [{"text": piece}], "hasMoreFragments": True}]}
+        # Citations arrive last, as they do live, once the answer is grounded.
+        yield {"chatId": full["chatId"], "messages": [{
+            "author": "GLEAN_AI", "messageType": "CONTENT", "fragments": [],
+            "citations": msg.get("citations") or []}]}
+        return
+    if path == "/agents/runs/stream":
+        for i, word in enumerate(_mock_agent_text(body).split(" ")):
+            time.sleep(0.01)
+            yield {"messages": [{"role": "GLEAN_AI", "content": [
+                {"type": "text", "text": word if i == 0 else " " + word}]}]}
+        return
+    yield _mock_response(path, body)
+
+
+def _mock_offset(cursor: Optional[str]) -> int:
+    if cursor and cursor.startswith(_MOCK_CURSOR_PREFIX):
+        try:
+            return max(0, int(cursor[len(_MOCK_CURSOR_PREFIX):]))
+        except ValueError:
+            pass
+    return 0
+
+
 def _mock_response(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
     time.sleep(0.25)  # feel of a network call
     if path == "/chat":
-        q = body["messages"][-1]["fragments"][0]["text"]
-        cites = mock_corpus.citations(q, 3)
-        titles = ", ".join(c["sourceDocument"]["title"] for c in cites)
-        return {
-            "chatId": body.get("chatId") or f"chat_{uuid.uuid4().hex[:8]}",
-            "messages": [{
-                "author": "GLEAN_AI",
-                "messageType": "CONTENT",
-                "fragments": [{"text":
-                    f"[mock] You asked: {q}\n\n"
-                    f"Drawing on {len(cites)} documents from the {mock_corpus.COMPANY} index "
-                    f"({titles}), here is a simulated answer. Configure a real token with "
-                    f"/login — or sign in with /auth login — to hit live Glean."}],
-                "citations": cites,
-            }],
-        }
+        return _mock_chat(body)
+    if path == "/listchats":
+        _seed_mock_chats()
+        # Newest first. Reversing insertion order before the stable sort
+        # breaks same-second ties toward the chat touched last.
+        chats = sorted(reversed(list(_MOCK_CHATS.values())),
+                       key=lambda c: -c.get("updateTime", 0))
+        return {"chatResults": [
+            {"chat": {k: v for k, v in c.items() if k != "messages"}} for c in chats]}
+    if path == "/getchat":
+        _seed_mock_chats()
+        chat = _MOCK_CHATS.get(body.get("id") or "")
+        if chat is None:
+            raise GleanError(f"HTTP 404 from /getchat: no chat with id {body.get('id')!r}")
+        return {"chatResult": {"chat": chat},
+                "pagination": {"hasNextPage": False, "hasPreviousPage": False}}
     if path == "/search":
         q = body.get("query", "")
         n = body.get("pageSize", 10)
@@ -796,9 +1193,12 @@ def _mock_response(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         wants_facets = "datasource" in (
             (body.get("requestOptions") or {}).get("facets") or []
         )
-        resp: Dict[str, Any] = {
-            "results": mock_corpus.search(q, page_size=n, datasource=datasource)
-        }
+        offset = _mock_offset(body.get("cursor"))
+        results, has_more = mock_corpus.search_page(
+            q, page_size=n, datasource=datasource, offset=offset)
+        resp: Dict[str, Any] = {"results": results, "hasMoreResults": has_more}
+        if has_more:
+            resp["cursor"] = f"{_MOCK_CURSOR_PREFIX}{offset + len(results)}"
         if wants_facets:
             resp["facetResults"] = [{
                 "sourceName": "datasource",
@@ -826,9 +1226,14 @@ def _mock_response(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
             agents = [a for a in agents if name in a["name"].lower()]
         return {"agents": agents}
     if path in ("/agents/runs/wait", "/agents/runs/stream"):
-        return {"runId": f"run_{uuid.uuid4().hex[:6]}",
-                "output": f"[mock agent {body.get('agent_id')}] Finished task: "
-                          f"{body.get('input','')[:60]}..."}
+        # AgentRunWaitResponse, as the spec defines it: the run plus messages.
+        return {
+            "run": {"agent_id": body.get("agent_id"), "status": "SUCCESS"},
+            "messages": [
+                {"role": "USER", "content": [{"type": "text", "text": body.get("input", "")}]},
+                {"role": "GLEAN_AI", "content": [{"type": "text", "text": _mock_agent_text(body)}]},
+            ],
+        }
     if path == "/tools/list":
         return {"tools": [
             {"name": "search", "description": "Search the company index."},

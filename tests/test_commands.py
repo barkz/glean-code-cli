@@ -1,6 +1,8 @@
 """Tests for glean_code.commands"""
+import io
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -86,7 +88,7 @@ class TestDispatch(unittest.TestCase):
         }
         with patch("builtins.print"):
             dispatch(s, "hello there")
-        s.client.chat.assert_called_once_with("hello there", chat_id=None, agent=None, stream=False)
+        s.client.chat.assert_called_once_with("hello there", chat_id=None, agent=None)
 
     def test_slash_command_dispatches_correctly(self):
         s = _mock_session()
@@ -388,7 +390,7 @@ class TestCmdChat(unittest.TestCase):
         with patch("builtins.print"):
             HANDLERS["chat"](s, ["follow up"], {})
         s.client.chat.assert_called_once_with(
-            "follow up", chat_id="existing-thread", agent=None, stream=False
+            "follow up", chat_id="existing-thread", agent=None
         )
 
     def test_new_flag_resets_chat_id(self):
@@ -401,7 +403,7 @@ class TestCmdChat(unittest.TestCase):
         with patch("builtins.print"):
             HANDLERS["chat"](s, ["new topic"], {"new": True})
         s.client.chat.assert_called_once_with(
-            "new topic", chat_id=None, agent=None, stream=False
+            "new topic", chat_id=None, agent=None
         )
 
     def test_explicit_chat_id_flag_overrides_session(self):
@@ -414,7 +416,7 @@ class TestCmdChat(unittest.TestCase):
         with patch("builtins.print"):
             HANDLERS["chat"](s, ["msg"], {"chat-id": "explicit-id"})
         s.client.chat.assert_called_once_with(
-            "msg", chat_id="explicit-id", agent=None, stream=False
+            "msg", chat_id="explicit-id", agent=None
         )
 
     def test_handles_glean_error(self):
@@ -434,7 +436,7 @@ class TestCmdChat(unittest.TestCase):
         with patch("builtins.print"):
             HANDLERS["chat"](s, ["what", "is", "pto"], {})
         s.client.chat.assert_called_once_with(
-            "what is pto", chat_id=None, agent=None, stream=False
+            "what is pto", chat_id=None, agent=None
         )
 
 
@@ -452,7 +454,7 @@ class TestCmdSearch(unittest.TestCase):
         with patch("builtins.print"):
             HANDLERS["search"](s, ["python", "testing"], {})
         s.client.search.assert_called_once_with(
-            "python testing", page_size=10, datasource=None
+            "python testing", page_size=10, datasource=None, cursor=None
         )
 
     def test_respects_page_size_flag(self):
@@ -460,21 +462,21 @@ class TestCmdSearch(unittest.TestCase):
         s.client.search.return_value = {"results": []}
         with patch("builtins.print"):
             HANDLERS["search"](s, ["query"], {"page-size": "5"})
-        s.client.search.assert_called_once_with("query", page_size=5, datasource=None)
+        s.client.search.assert_called_once_with("query", page_size=5, datasource=None, cursor=None)
 
     def test_respects_datasource_flag(self):
         s = _mock_session()
         s.client.search.return_value = {"results": []}
         with patch("builtins.print"):
             HANDLERS["search"](s, ["docs"], {"datasource": "gdrive"})
-        s.client.search.assert_called_once_with("docs", page_size=10, datasource="gdrive")
+        s.client.search.assert_called_once_with("docs", page_size=10, datasource="gdrive", cursor=None)
 
     def test_uses_config_default_page_size(self):
         s = _mock_session(default_page_size=20)
         s.client.search.return_value = {"results": []}
         with patch("builtins.print"):
             HANDLERS["search"](s, ["q"], {})
-        s.client.search.assert_called_once_with("q", page_size=20, datasource=None)
+        s.client.search.assert_called_once_with("q", page_size=20, datasource=None, cursor=None)
 
     def test_handles_glean_error(self):
         s = _mock_session()
@@ -511,17 +513,26 @@ class TestCmdAgents(unittest.TestCase):
 
     def test_agents_run_calls_client_with_joined_input(self):
         s = _mock_session()
-        s.client.agent_run.return_value = {"output": "done", "runId": "r1"}
-        with patch("builtins.print"):
+        s.client.agent_run.return_value = {"messages": [
+            {"role": "GLEAN_AI", "content": [{"type": "text", "text": "done"}]}]}
+        with patch("builtins.print") as mock_print:
             HANDLERS["agents.run"](s, ["agt_1", "do", "the", "thing"], {})
-        s.client.agent_run.assert_called_once_with("agt_1", "do the thing", stream=False)
+        s.client.agent_run.assert_called_once_with("agt_1", "do the thing")
+        output = " ".join(str(a) for call in mock_print.call_args_list for a in call[0])
+        self.assertIn("done", output)
 
-    def test_agents_run_stream_flag(self):
+    def test_agents_run_stream_flag_uses_the_stream_endpoint(self):
         s = _mock_session()
-        s.client.agent_run.return_value = {"output": "done", "runId": "r1"}
-        with patch("builtins.print"):
+        s.client.agent_run_stream.return_value = iter([
+            {"messages": [{"role": "GLEAN_AI", "content": [{"type": "text", "text": "par"}]}]},
+            {"messages": [{"role": "GLEAN_AI", "content": [{"type": "text", "text": "tial"}]}]},
+        ])
+        buf = io.StringIO()
+        with redirect_stdout(buf), patch("glean_code.ui.supports_colour", return_value=False):
             HANDLERS["agents.run"](s, ["agt_1", "task"], {"stream": True})
-        s.client.agent_run.assert_called_once_with("agt_1", "task", stream=True)
+        s.client.agent_run_stream.assert_called_once_with("agt_1", "task")
+        s.client.agent_run.assert_not_called()
+        self.assertIn("partial", buf.getvalue())
 
 
 class TestCmdTools(unittest.TestCase):

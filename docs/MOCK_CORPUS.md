@@ -425,6 +425,23 @@ Don't confuse it with `GLEAN_MOCK`, the separate switch that puts the
 [MCP server](MCP.md#running-the-mcp-server-on-mock-data) into mock mode. Setting both
 makes an agent answer from your own JSON corpus, still banner-labelled as fictional.
 
+### Generate one
+
+`/generate-mock-data` writes a corpus in this format for the sources you choose, so a demo
+can look like Outlook and SharePoint, or GitHub and Jira, instead of the built-in five:
+
+```text
+/generate-mock-data --type outlook,sharepoint --use
+/generate-mock-data --type all --count 30 --company Globex --seed 4
+```
+
+Ten source types are available: `gdrive`, `confluence`, `jira`, `github`, `slack`,
+`outlook`, `gmail`, `sharepoint`, `notion` and `salesforce`. Each has its own URL shapes,
+document types and containers. Output is deterministic for a given set of options, goes to
+`~/.gleancode/mock-data/<types>.json` unless you pass `--out`, and `--use` points
+`mock_corpus_path` at it. Every name is made up, and email addresses use the reserved
+`.example` domain. Full options: [`/generate-mock-data`](COMMANDS.md#generate-mock-data).
+
 ### File format
 
 ```json

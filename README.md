@@ -61,7 +61,7 @@ python3 install.py && glean    # installed, with a macOS Spotlight app
 | --- | --- |
 | `?login into acme and search for "Q2 plan"` | Natural language, planned and confirmed before anything runs |
 | `/search "checkout incident" --datasource jira` | Search every connected source |
-| `/chat "what changed in the pricing doc?"` | Threaded Glean Assistant chat |
+| `/chat "what changed in the pricing doc?" --stream` | Threaded Glean Assistant chat, streamed as it is written; `/chats resume` picks one up later |
 | `/agents.run <agent-id> "draft the release notes"` | Run agents, call tools |
 | `/insights --all --export insights.csv` | Usage metrics straight to CSV |
 | `/debug.user gdrive alice@example.com` | Why can't Alice see that doc? |
@@ -70,12 +70,15 @@ python3 install.py && glean    # installed, with a macOS Spotlight app
 | `/personal index ~/Documents --label docs` | Index your own files, locally |
 | `/graph "quarterly planning" --html graph.html` | Graph how that content relates — documents, authors, sources |
 | `/flow show` | Draw the investigations you ran |
+| `/search "q2 plan" --json` | Script it: piped in, commands print raw JSON and exit non-zero on failure |
+| `/profile use sandbox` | Switch between tenants without signing in again |
+| `/generate-mock-data --type outlook,sharepoint --use` | A demo corpus shaped like your audience's tools |
 
 <table>
 <tr><td width="50%" valign="top">
 
 ### 🔎 Search &amp; chat
-Search, autocomplete, recommendations, threaded chat, summarize, answers, feedback — plus docs, people, entities, announcements, collections, pins, Go Links, and verification.
+Search with `/more` paging, autocomplete, recommendations, streamed and resumable chat, summarize, answers, feedback — plus docs, people, entities, announcements, collections, pins, Go Links, and verification.
 `/graph` turns any result set into a knowledge graph of documents, authors and sources.
 [Knowledge graph](docs/GRAPH.md)
 
@@ -107,7 +110,7 @@ MAU/WAU, sign-ups, search satisfaction, clicks by datasource, Assistant and Agen
 </td><td width="50%" valign="top">
 
 ### 🛠️ Terminal craft
-`/help` for every command, tab completion that cycles matches, a powerline-style status bar, themes, and `/scaffold` for stdlib-only starter projects.
+`/help` for every command, tab completion that cycles matches, history that survives restarts, named tenant profiles, a powerline-style status bar, themes, `--json` and exit codes for scripts, and `/scaffold` for stdlib-only starter projects.
 [Commands](docs/COMMANDS.md)
 
 </td></tr>
@@ -188,14 +191,14 @@ The same extension in VSCodium:
 | 🔐 **[SSO / OAuth](docs/SSO_OAUTH.md)** · **[Secure tokens](docs/SECURE_TOKENS.md)** | Browser sign-in, secure refs, the masking matrix |
 | 🔌 **[MCP server](docs/MCP.md)** | Glean as native tools in Claude Code, Claude Desktop, Cursor |
 | 🏛️ **[Architecture](docs/ARCHITECTURE.md)** · **[REST paths](docs/REST_PATHS.md)** | Module map, request flow, endpoints, how to add a command |
-| ✅ **[Testing](docs/TESTING.md)** | Running the 1,151-test suite and what it covers |
+| ✅ **[Testing](docs/TESTING.md)** | Running the test suite and what it covers |
 | 🛟 **[Support](SUPPORT.md)** · **[Changelog](CHANGELOG.md)** | How to report a bug · release history |
 
 > [!NOTE]
 > ℹ️ **Known API incompatibilities.** Twelve Client API commands currently diverge from Glean's
 > published OpenAPI spec — seven return 404/405/400 against a live tenant. The Indexing and
 > Custom Metadata surfaces are unaffected, and mock mode masks all of it. Full detail,
-> locations, and suggested fixes: **[incompat_report.md](incompat_report.md)**.
+> locations, and suggested fixes: **[docs/history/incompat_report.md](docs/history/incompat_report.md)**.
 
 <br>
 

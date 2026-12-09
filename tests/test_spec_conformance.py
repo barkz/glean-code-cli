@@ -28,7 +28,7 @@ CLIENT_PY = REPO / "glean_code" / "client.py"
 MANIFEST = Path(__file__).resolve().parent / "spec_manifest.json"
 
 # How each helper maps onto a surface in the manifest.
-POST_HELPERS = {"_post": "client", "_indexing_post": "indexing"}
+POST_HELPERS = {"_post": "client", "_post_stream": "client", "_indexing_post": "indexing"}
 BASE_TO_SURFACE = {
     "effective_indexing_base_url": "indexing",
     "effective_metadata_base_url": "metadata",

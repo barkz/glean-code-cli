@@ -90,10 +90,23 @@ class TestSanitizeForHistory(unittest.TestCase):
         self.assertIn("token.secure.client", result)
         self.assertNotIn("***", result)
 
-    def test_malformed_unclosed_quote_returned_as_is(self):
-        line = '/login --token "unclosed'
-        result = _sanitize_for_history(line)
-        self.assertEqual(result, line)
+    def test_malformed_unclosed_quote_still_masks_the_token(self):
+        # shlex cannot split this; the line still goes to the history file.
+        result = _sanitize_for_history('/login --instance acme --token glean_abc123"')
+        self.assertNotIn("glean_abc123", result)
+        self.assertIn("--token ***", result)
+
+    def test_malformed_config_set_still_masks_the_token(self):
+        result = _sanitize_for_history('/config set api_token "glean_xyz789')
+        self.assertNotIn("glean_xyz789", result)
+
+    def test_malformed_line_keeps_secure_refs(self):
+        result = _sanitize_for_history('/login --token token.secure.client "x')
+        self.assertIn("token.secure.client", result)
+
+    def test_malformed_line_without_secrets_is_unchanged(self):
+        line = '/search "unclosed'
+        self.assertEqual(_sanitize_for_history(line), line)
 
     def test_other_flags_not_masked(self):
         result = _sanitize_for_history("/login --instance acme-be.glean.com")

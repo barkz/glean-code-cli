@@ -9,7 +9,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -247,14 +247,14 @@ class TestGraphCommand(unittest.TestCase):
             resp.update(extra)
         session.client.search.return_value = resp
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["graph"](session, pos, flags)
         return session, buf.getvalue()
 
     def test_requires_a_query(self):
         session = _session()
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["graph"](session, [], {})
         self.assertIn("Usage", buf.getvalue())
         session.client.search.assert_not_called()
@@ -291,7 +291,7 @@ class TestGraphCommand(unittest.TestCase):
         session = _session()
         session.client.search.side_effect = GleanError("boom")
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["graph"](session, ["planning"], {})
         self.assertIn("boom", buf.getvalue())
 

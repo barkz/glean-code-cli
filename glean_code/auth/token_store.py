@@ -35,12 +35,17 @@ class Tokens:
     expires_at: Optional[float] = None
     token_type: str = "Bearer"
     scope: Optional[str] = None
+    # The Glean host these tokens were issued by. A token is only ever sent to
+    # that host, so switching /profile to another tenant cannot leak it there.
+    # None on files written before this field existed.
+    instance: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def tokens_from_response(payload: dict, prior_refresh_token: Optional[str] = None) -> Tokens:
+def tokens_from_response(payload: dict, prior_refresh_token: Optional[str] = None,
+                         instance: Optional[str] = None) -> Tokens:
     """Build a Tokens object from a raw OAuth token-endpoint JSON response.
 
     Refresh responses sometimes omit a new refresh_token; in that case we keep
@@ -54,6 +59,7 @@ def tokens_from_response(payload: dict, prior_refresh_token: Optional[str] = Non
         expires_at=expires_at,
         token_type=payload.get("token_type", "Bearer"),
         scope=payload.get("scope"),
+        instance=instance,
     )
 
 
@@ -82,7 +88,8 @@ def load_tokens() -> Optional[Tokens]:
         data = json.loads(AUTH_PATH.read_text())
         if not data.get("access_token"):
             return None
-        allowed = {"access_token", "refresh_token", "expires_at", "token_type", "scope"}
+        allowed = {"access_token", "refresh_token", "expires_at", "token_type", "scope",
+                   "instance"}
         return Tokens(**{k: v for k, v in data.items() if k in allowed})
     except Exception:
         return None

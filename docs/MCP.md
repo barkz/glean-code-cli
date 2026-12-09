@@ -1,7 +1,7 @@
 # MCP server
 
 `glean_mcp.py` exposes Glean as an MCP server so Claude Code, Claude Desktop,
-and Cursor can call Glean search, chat, and agents as native tools.
+and Cursor can call Glean search, chat, documents, people, agents and tools as native tools.
 
 It reads the same `~/.gleancode/config.json` but forces `mode = "live"` regardless of what
 that file says, so MCP tools call the real API by default. Mock mode is available but must be
@@ -90,6 +90,10 @@ by `/login` in the REPL). You can also pass them as environment variables:
 | `chat` | Chat with the Glean Assistant; pass `chat_id` to continue a thread |
 | `list_agents` | List available agents; optional `query` filter |
 | `run_agent` | Run an agent by id and return its output |
+| `read_document` | Read a document's full text by URL or id, e.g. one a `search` result or `chat` citation points at; optional `max_chars` |
+| `get_person` | Look up a person by email: name, title, department, location, manager |
+| `list_tools` | List the Glean tools (actions) the token can call |
+| `call_tool` | Call a Glean tool by name with a JSON `parameters` object. Tools can write to connected apps, and the tool description tells the agent to confirm with the user first |
 | `get_flow` | The captured investigation graph — sessions, citations, links. See [docs/FLOW_MAPPER.md](FLOW_MAPPER.md) |
 | `get_flow_summary` | What was investigated and what connected to what, in prose |
 | `get_flow_collapsed` | The compact view — threads folded into counted nodes |

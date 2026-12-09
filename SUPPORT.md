@@ -94,7 +94,7 @@ What makes review quick:
 
 - **Tests.** The suite is stdlib-only and runs in seconds: `python3 -m unittest discover tests/`.
   A bug fix should come with a test that fails before it and passes after.
-- **Green CI.** The workflow runs the suite across Python 3.9–3.13 on Linux plus macOS.
+- **Green CI.** The workflow runs the suite across Python 3.9–3.14 on Linux plus macOS.
 - **Docs updated in the same PR** when behavior changes. A code change that leaves the README
   describing the old behavior isn't finished.
 - **One concern per PR.** A focused diff gets reviewed in an evening; a large mixed one waits

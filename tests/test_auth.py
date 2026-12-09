@@ -273,5 +273,57 @@ class TestConfigIntegration(unittest.TestCase):
         self.assertEqual(cfg.effective_api_token, "legacy")
 
 
+class TestTokenInstanceBinding(unittest.TestCase):
+    """A token is only sent to the instance that issued it (see /profile)."""
+
+    def setUp(self):
+        import tempfile, pathlib
+        self.tmp = tempfile.mkdtemp()
+        mock.patch.object(token_store, "AUTH_PATH", pathlib.Path(self.tmp) / "auth.json").start()
+        mock.patch.object(token_store, "AUTH_DIR", pathlib.Path(self.tmp)).start()
+
+    def tearDown(self):
+        mock.patch.stopall()
+
+    def _save(self, instance):
+        token_store.save_tokens(token_store.Tokens(
+            access_token="OAUTH", expires_at=time.time() + 600, instance=instance))
+
+    def test_token_is_used_for_its_own_instance(self):
+        self._save("acme-be.glean.com")
+        cfg = Config(instance="acme-be.glean.com", api_token="legacy")
+        self.assertEqual(cfg.effective_api_token, "OAUTH")
+
+    def test_token_is_withheld_from_another_instance(self):
+        self._save("acme-be.glean.com")
+        cfg = Config(instance="other-be.glean.com", api_token="legacy")
+        self.assertEqual(cfg.effective_api_token, "legacy")
+
+    def test_instance_ids_are_normalised_before_comparing(self):
+        self._save("acme-be.glean.com")
+        cfg = Config(instance="acme")   # instance id form of the same host
+        self.assertEqual(cfg.effective_api_token, "OAUTH")
+
+    def test_legacy_token_files_fall_back_to_the_registered_client_instance(self):
+        self._save(None)
+        cfg = Config(instance="other-be.glean.com",
+                     oauth_client_instance="acme-be.glean.com")
+        self.assertIsNone(AuthManager(cfg).current_access_token())
+
+    def test_legacy_token_files_with_no_binding_keep_working(self):
+        self._save(None)
+        cfg = Config(instance="acme-be.glean.com")
+        self.assertEqual(cfg.effective_api_token, "OAUTH")
+
+    def test_status_reports_signed_out_for_another_instance(self):
+        self._save("acme-be.glean.com")
+        self.assertTrue(AuthManager(Config(instance="acme")).get_status().authenticated)
+        self.assertFalse(AuthManager(Config(instance="other")).get_status().authenticated)
+
+    def test_the_instance_round_trips_through_the_file(self):
+        self._save("acme-be.glean.com")
+        self.assertEqual(token_store.load_tokens().instance, "acme-be.glean.com")
+
+
 if __name__ == "__main__":
     unittest.main()

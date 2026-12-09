@@ -11,6 +11,7 @@ import shlex
 from typing import Dict, List, Optional
 
 from .help_docs import DOCS
+from .mock_generate import SOURCE_TYPES
 
 try:
     import readline
@@ -28,8 +29,17 @@ _CONFIG_KEYS = [
     "oauth_client_id", "oauth_client_instance", "oauth_scopes", "redirect_port",
     "oauth_authorize_url", "oauth_token_url", "oauth_registration_url",
     "mode", "theme", "default_page_size", "mock_corpus_path",
-    "flow_capture", "window_title",
+    "flow_capture", "window_title", "output", "timeout", "max_retries",
 ]
+
+_CONFIG_VALUES: Dict[str, List[str]] = {
+    "mode":   ["live", "mock", "auto", "local"],
+    "output": ["text", "json"],
+}
+
+_CHATS_SUBCMDS = ["list", "show", "resume"]
+_PROFILE_SUBCMDS = ["list", "save", "use", "delete"]
+_MOCK_TYPES = list(SOURCE_TYPES) + ["all"]
 
 _CONFIG_SUBCMDS = ["get", "set", "list"]
 
@@ -92,6 +102,13 @@ class _Completer:
                 last_flag = t[2:]
                 break
 
+        # ── /generate-mock-data --type <source-tab> ──────────────────────
+        if cmd == "generate-mock-data" and last_flag == "type":
+            # Comma lists complete per item: --type slack,ji<tab> -> slack,jira
+            head, _, partial = text.rpartition(",")
+            prefix = head + "," if head else ""
+            return [prefix + v for v in _MOCK_TYPES if v.startswith(partial)]
+
         # ── enum value for a known flag ──────────────────────────────────
         if last_flag in _FLAG_VALUES:
             return [v for v in _FLAG_VALUES[last_flag] if v.startswith(text)]
@@ -112,11 +129,11 @@ class _Completer:
                 if len(tokens) == 2 or (len(tokens) == 3 and not ends_with_space):
                     partial = "" if ends_with_space else tokens[-1]
                     return [k for k in _CONFIG_KEYS if k.startswith(partial)]
-                # /config set mode <value-tab>
-                if sub == "set" and len(tokens) >= 3 and tokens[2] == "mode":
+                # /config set mode|output <value-tab>
+                if sub == "set" and len(tokens) >= 3 and tokens[2] in _CONFIG_VALUES:
                     if len(tokens) == 3 or (len(tokens) == 4 and not ends_with_space):
                         partial = "" if ends_with_space else tokens[-1]
-                        return [v for v in _FLAG_VALUES["mode"] if v.startswith(partial)]
+                        return [v for v in _CONFIG_VALUES[tokens[2]] if v.startswith(partial)]
 
         # ── /mcp subcommands, then client names for `config` ─────────────
         if cmd == "mcp":
@@ -133,6 +150,22 @@ class _Completer:
             if len(tokens) == 1 or (len(tokens) == 2 and not ends_with_space):
                 partial = "" if ends_with_space else tokens[-1]
                 return [s for s in _FLOW_SUBCMDS if s.startswith(partial)]
+
+        # ── /chats subcommands ───────────────────────────────────────────
+        if cmd == "chats":
+            if len(tokens) == 1 or (len(tokens) == 2 and not ends_with_space):
+                partial = "" if ends_with_space else tokens[-1]
+                return [s for s in _CHATS_SUBCMDS if s.startswith(partial)]
+
+        # ── /profile subcommands, then saved profile names ───────────────
+        if cmd == "profile":
+            if len(tokens) == 1 or (len(tokens) == 2 and not ends_with_space):
+                partial = "" if ends_with_space else tokens[-1]
+                return [s for s in _PROFILE_SUBCMDS if s.startswith(partial)]
+            if tokens[1] in ("use", "delete", "save") and (
+                    len(tokens) == 2 or (len(tokens) == 3 and not ends_with_space)):
+                partial = "" if ends_with_space else tokens[-1]
+                return [n for n in _profile_names() if n.startswith(partial)]
 
         # ── /personal subcommands ────────────────────────────────────────
         if cmd == "personal":
@@ -162,6 +195,15 @@ class _Completer:
         if text == "" and doc:
             return [p[0] for p in doc.get("params", []) if p[0].startswith("--")]
 
+        return []
+
+
+def _profile_names() -> List[str]:
+    """Saved profile names, read fresh so a /profile save shows up at once."""
+    try:
+        from .config import Config
+        return sorted(Config.load().profiles)
+    except Exception:
         return []
 
 

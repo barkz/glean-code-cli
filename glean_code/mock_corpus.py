@@ -1524,6 +1524,21 @@ def search(query: str, page_size: int = 10,
     return [as_result(d, tokens) for d in ranked[:n]]
 
 
+def search_page(query: str, page_size: int = 10, datasource: Optional[str] = None,
+                offset: int = 0) -> "tuple[List[Dict[str, Any]], bool]":
+    """One page of results starting at `offset`, and whether more follow.
+
+    Backs cursor paging in mock mode: the cursor is just the next offset, which
+    is enough because the ranking is deterministic for a given query.
+    """
+    ranked = rank(query, datasource)
+    n = max(0, min(int(page_size or 10), MAX_RESULTS))
+    offset = max(0, int(offset or 0))
+    tokens = _tokens(query or "")
+    page = [as_result(d, tokens) for d in ranked[offset:offset + n]]
+    return page, offset + len(page) < len(ranked)
+
+
 def facet_buckets(datasource: Optional[str] = None) -> List[Dict[str, Any]]:
     counts = corpus()["counts"]
     seen = [d["datasource"] for d in documents()]

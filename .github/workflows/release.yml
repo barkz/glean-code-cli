@@ -39,9 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is the documented floor (ships with macOS); 3.13 is the ceiling we claim.
+        # 3.9 is the documented floor (ships with macOS); 3.14 is the ceiling we claim.
         os: [ubuntu-latest]
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
         exclude:
           # ubuntu-latest is 26.04, for which actions/python-versions publishes
           # no 3.9 build; 24.04 still has one, so the floor stays tested there.

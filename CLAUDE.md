@@ -15,10 +15,11 @@ python3 -m glean_code
 # Install it (builds a stdlib-only zipapp; adds a macOS Spotlight app bundle)
 python3 install.py           # --cli-only, --dev, --prefix, --verify, --uninstall
 
-# Pipe a single command (non-interactive; cli.py detects a non-tty stdin)
-echo '/search "q2 plan"' | python3 -m glean_code
+# Pipe commands (non-interactive; cli.py detects a non-tty stdin). No banner; exits 1 if any
+# line failed. Add --json for the raw API response on stdout.
+echo '/search "q2 plan" --json' | python3 -m glean_code
 
-# Run the full test suite (1,151 tests, stdlib unittest — works with or without pytest)
+# Run the full test suite (1,298 tests, stdlib unittest — works with or without pytest)
 python3 -m pytest tests/
 python3 -m unittest discover tests/
 
@@ -53,9 +54,11 @@ Mock content is fictional and local content is real-but-narrow, and both carry a
 The flow is: `cli.py` (REPL loop) → `dispatch()` → a registered handler → a `GleanClient` method → `_post`/`_indexing_post` (live HTTP or mock).
 
 - **[glean_code/cli.py](glean_code/cli.py)** — REPL loop, banner, status bar, readline setup. Wraps `dispatch` so an exception never crashes the REPL.
-- **[glean_code/commands.py](glean_code/commands.py)** — the bulk of the code (~2400 lines). Command parser, the `HANDLERS` registry, every `cmd_*` handler, the natural-language planner, and `dispatch`. See "Adding a command" below.
-- **[glean_code/client.py](glean_code/client.py)** — `GleanClient` plus all mock responses. Each API method is a thin wrapper around `self._post(path, body)` or `self._indexing_post(path, body)`; to retarget a REST path for a different tenant, edit it here (one line per method).
+- **[glean_code/commands.py](glean_code/commands.py)** — the bulk of the code (~3900 lines). Command parser, the `HANDLERS` registry, every `cmd_*` handler, the natural-language planner, and `dispatch`. See "Adding a command" below.
+- **[glean_code/client.py](glean_code/client.py)** — `GleanClient` plus all mock responses. Each API method is a thin wrapper around `self._post(path, body)`, `self._post_stream(path, body)` (NDJSON for `/chat`, SSE for `/agents/runs/stream`; mock mode yields the same shapes in chunks via `_mock_stream`) or `self._indexing_post(path, body)`; to retarget a REST path for a different tenant, edit it here (one line per method). All live HTTP goes through `_open`, which applies `config.timeout` and retries 429/503 always and 502/504 only for idempotent requests (`_is_idempotent`).
 - **[glean_code/config.py](glean_code/config.py)** — `Config` dataclass, persisted to `~/.gleancode/config.json` (chmod `0o600`). Computes `effective_base_url`, `effective_indexing_base_url`, `effective_*_token`, and `effective_mode`.
+- **[glean_code/history.py](glean_code/history.py)** — persistent command history (`~/.gleancode/history`, `0600`). Only the REPL sets `Session.history_file`, so tests never write to `~`.
+- **[glean_code/mock_generate.py](glean_code/mock_generate.py)** — `/generate-mock-data`: deterministic fictional corpora per source type, in the format `mock_corpus` loads.
 - **[glean_code/help_docs.py](glean_code/help_docs.py)** — the `DOCS` dict. Drives `/help <command>`, the NL planner's command catalogue, and the generated [docs/COMMANDS.md](docs/COMMANDS.md). A command with no `DOCS` entry is invisible to `/help` and to the planner.
 - **[glean_code/personal.py](glean_code/personal.py)** — Glean Personal: the local content index. SQLite schema + `connect`/`_migrate` (mirroring flow.py), chunking, incremental indexing, FTS5 search with a no-FTS5 fallback, the phrase graph, and the Client-API response adapters that `_local_response` calls. See [docs/PERSONAL.md](docs/PERSONAL.md).
 - **[glean_code/extract.py](glean_code/extract.py)** — text extraction per file type. Office formats (`.docx`/`.xlsx`/`.pptx`) are ZIP+XML, read with `zipfile` + `xml.etree`; `INCLUDE_PATTERNS` is derived from `SUPPORTED_EXTS` so the walker's globs cannot drift from what the extractor handles. PDF and legacy binary formats are deliberately out of scope.
@@ -69,7 +72,10 @@ The flow is: `cli.py` (REPL loop) → `dispatch()` → a registered handler → 
 
 - `?<text>` → `/ask` (natural-language planner shorthand)
 - bare text with no leading `/` → `/chat`
-- `/<cmd> ...` → looked up in `HANDLERS`; args parsed by `parse_args` into `(positional, flags)` where `--flag value` → `{flag: value}` and a bare `--flag` → `{flag: True}`.
+- `/<cmd> ...` → looked up in `HANDLERS`; args parsed by `parse_args` into `(positional, flags)` where `--flag value` → `{flag: value}` and a bare `--flag` → `{flag: True}`. Flags in `BOOLEAN_FLAGS` never consume a value; add a new switch there.
+- `dispatch` returns `False` when the command reported an error. Handlers signal failure only by calling `ui.print_err` (which writes to stderr and is counted), so no handler returns a status. A piped run exits 1 if any line failed.
+- `--json` (or `config.output == "json"`) is handled in `_run`: stdout is captured, `client.recorded` collects every response, and the last one is printed raw. Commands that prompt for input belong in `_JSON_EXEMPT`.
+- Read numeric flags with `_num_flag(flags, "name", default=..., minimum=...)`, not `int(flags.get(...))`. It raises `FlagError`, which `register`'s wrapper reports as a usage error.
 
 ### Two API surfaces, two tokens
 
@@ -90,7 +96,7 @@ Client API (`/rest/api/v1`, `api_token`) and Indexing API (`/api/index/v1`, `ind
 6. Add tests (mock-mode handler test + client/mock test). Reuse the `_mock_session()` helper pattern in the test files.
 7. Confirm the path exists in the spec. `tests/test_spec_conformance.py` asserts every REST path and method in `client.py` appears in `tests/spec_manifest.json`, which is generated from Glean's published OpenAPI specs by `tools/refresh_spec_manifest.py`. If the test fails, the endpoint is not in the spec — check the path before assuming the manifest is stale. Twelve calls once drifted precisely because mock responses are keyed on the same path strings the live client posts to, so a wrong path was wrong consistently and the suite stayed green.
 
-**Token safety** — never let real secrets reach disk or the history buffer. Secure refs (`token.secure.client` / `token.secure.indexing`) are stored verbatim and resolved from `$GLEAN_CLIENT_TOKEN` / `$GLEAN_INDEXING_TOKEN` at request time via `resolve_secure`. `_sanitize_for_history` masks `--token`/`--indexing-token` values and `/config set <token-key>` values before they enter `command_history`. `_display_token` masks literals to `***1234`. Preserve all of this when adding any command that handles a token.
+**Token safety** — never let real secrets reach disk or the history buffer. Profiles (`config.profiles`) hold tokens too, so anything that displays config goes through `Config.to_display_dict()` / `mask_token`. OAuth tokens record their issuing `instance` and `AuthManager` withholds them from any other instance. Secure refs (`token.secure.client` / `token.secure.indexing`) are stored verbatim and resolved from `$GLEAN_CLIENT_TOKEN` / `$GLEAN_INDEXING_TOKEN` at request time via `resolve_secure`. `_sanitize_for_history` masks `--token`/`--indexing-token` values and `/config set <token-key>` values before they enter `command_history`. `_display_token` masks literals to `***1234`. Preserve all of this when adding any command that handles a token.
 
 ## Versioning
 

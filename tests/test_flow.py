@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -372,7 +372,7 @@ class TestFlowCommand(unittest.TestCase):
     def _run(self, pos, flags=None, cfg=None):
         session = Session(cfg or Config(mode="mock", instance=INSTANCE))
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["flow"](session, pos, flags or {})
         return buf.getvalue()
 
@@ -473,7 +473,7 @@ class TestShowRendering(unittest.TestCase):
         with mock.patch.object(flow, "DB_PATH", db.path), \
                 mock.patch.object(ui, "term_width", lambda default=80: width), \
                 mock.patch.object(ui, "supports_colour", lambda: colour), \
-                redirect_stdout(buf):
+                redirect_stdout(buf), redirect_stderr(buf):
             HANDLERS["flow"](session, ["show"], flags or {})
         return buf.getvalue()
 

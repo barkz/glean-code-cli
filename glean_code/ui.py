@@ -108,6 +108,7 @@ def title_text(
     instance: Optional[str] = None,
     has_token: bool = False,
     style_name: str = "full",
+    profile: Optional[str] = None,
 ) -> str:
     """Build the terminal window/tab title for the current session state.
 
@@ -122,6 +123,10 @@ def title_text(
     label = mode if mode in ("live", "mock", "local") else "auto"
     if mode == "auto":
         label = "live" if has_token else "mock"
+
+    if profile:
+        # A profile name is the user's own label, so it is safe in every style.
+        label = f"{profile}, {label}"
 
     if style_name == "plain" or not instance:
         return f"Glean Code ({label})"
@@ -276,8 +281,31 @@ def bullet_list(items: Iterable[str], marker: str = "▸", colour: str = C.BLUE)
     return "\n".join(f"  {style(marker, colour)} {it}" for it in items)
 
 
+# Every error a command reports, in order. dispatch() compares the length
+# before and after a command to decide whether it failed, which is what gives
+# piped runs a meaningful exit status and lets --json report the message. A
+# handler signals failure by calling print_err, so no handler had to change.
+_errors: List[str] = []
+
+
+def error_count() -> int:
+    return len(_errors)
+
+
+def errors_since(mark: int) -> List[str]:
+    return _errors[mark:]
+
+
 def print_err(msg: str) -> None:
-    print(style("✖ " + msg, C.RED, C.BOLD))
+    _errors.append(msg)
+    # stderr, so a piped `| jq` or `> out.txt` captures results, not failures.
+    # Flush stdout first: it is block-buffered when piped, and without this an
+    # error would print ahead of the output that came before it.
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    print(style("✖ " + msg, C.RED, C.BOLD), file=sys.stderr)
 
 
 def print_info(msg: str) -> None:
@@ -306,6 +334,7 @@ def status_bar(
     has_token: bool = False,
     act_as: Optional[str] = None,
     chat_id: Optional[str] = None,
+    profile: Optional[str] = None,
 ) -> str:
     """Full-width coloured status bar. Returns '' when colour is unsupported."""
     if not supports_colour():
@@ -322,6 +351,9 @@ def status_bar(
         segs.append(("55",  "255", " ● LOCAL "))
     else:
         segs.append(("241", "255", " ● AUTO "))
+
+    if profile:
+        segs.append(("30", "255", f"  ⧉ {profile} "))
 
     if instance:
         host = instance
