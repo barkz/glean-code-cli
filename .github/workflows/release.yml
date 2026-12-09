@@ -42,7 +42,14 @@ jobs:
         # 3.9 is the documented floor (ships with macOS); 3.13 is the ceiling we claim.
         os: [ubuntu-latest]
         python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        exclude:
+          # ubuntu-latest is 26.04, for which actions/python-versions publishes
+          # no 3.9 build; 24.04 still has one, so the floor stays tested there.
+          - os: ubuntu-latest
+            python: "3.9"
         include:
+          - os: ubuntu-24.04
+            python: "3.9"
           # The installer's macOS app-bundle path only really exercises on macOS.
           - os: macos-latest
             python: "3.12"
